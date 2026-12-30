@@ -7,7 +7,7 @@ use tokio::{
     sync::watch,
     time::{Duration, sleep},
 };
-struct Tray(State, i32);
+struct Tray(State, u64);
 fn item(label: &str, cmd: String) -> MenuItem<Tray> {
     StandardItem {
         label: label.replace('_', "__"),
@@ -150,17 +150,18 @@ impl ksni::Tray for Tray {
 }
 // Mirror one half of the AirDrop glyph around its vertical axis. The three
 // arcs stop 42° from vertical, leaving room for the pointer or pause bars.
-fn airdrop(x: f32, y: f32, paused: bool) -> bool {
+fn airdrop(x: f32, y: f32, paused: bool, pulse: f32) -> bool {
     let x = (x - 16.).abs();
     let y = y - 15.;
     let r2 = x * x + y * y;
-    if r2 <= 2.25 * 2.25 {
+    let center = 2.25 + 0.55 * pulse;
+    if r2 <= center * center {
         return true;
     }
     let (sin, cos) = (0.6691, 0.7431);
     let inside_gap = x * cos < y * sin;
     for radius in [5.6, 9.75, 13.9] {
-        let half = 1.12;
+        let half = 1.12 + 0.5 * pulse;
         if inside_gap {
             let dx = x - radius * sin;
             let dy = y - radius * cos;
@@ -184,65 +185,96 @@ fn airdrop(x: f32, y: f32, paused: bool) -> bool {
     }
 }
 
-fn icon(s: &State, frame: i32) -> Icon {
+const RIPPLE_MS: u64 = 3500;
+const FRAME_MS: u64 = 25;
+const PASS_MS: u64 = 700;
+
+// A sharp leading edge and a longer cosine tail. The fifth, empty band
+// gives the outer ring time to fade as the next pass starts at the center.
+fn wave(direction: Activity, ms: u64) -> [f32; 4] {
+    let position = (ms % PASS_MS) as f32 * 5. / PASS_MS as f32 - 0.45;
+    std::array::from_fn(|i| {
+        let band = match direction {
+            Activity::Sent => i,
+            Activity::Received => 3 - i,
+        };
+        let mut distance = position - band as f32;
+        if distance < -2.5 {
+            distance += 5.;
+        }
+        if distance > 2.5 && ms < RIPPLE_MS - PASS_MS {
+            distance -= 5.;
+        }
+        let width = if distance < 0. { 1.2 } else { 1.9 };
+        0.5 + 0.5 * (std::f32::consts::PI * (distance / width).clamp(-1., 1.)).cos()
+    })
+}
+
+fn icon(s: &State, ms: u64) -> Icon {
     let mut data = vec![0; 32 * 32 * 4];
-    let phase = s.transfer.as_ref().map(|(_, phase, _)| *phase);
-    let listening = (s.listening && s.radio.is_some()) || phase == Some(Phase::Listening);
-    let download = s.incoming || s.downloaded.is_some() || phase == Some(Phase::Download);
-    let upload = phase == Some(Phase::Upload);
-    let activity = if upload {
-        Some(Activity::Sent)
-    } else if download {
-        Some(Activity::Received)
-    } else {
-        s.activity.map(|a| a.0)
-    };
+    let listening =
+        (s.listening && s.radio.is_some()) || matches!(s.transfer, Some((_, Phase::Listening, _)));
+    let motion = s
+        .activity
+        .map(|(direction, _)| (direction, wave(direction, ms)));
+    let t = (RIPPLE_MS.saturating_sub(ms) as f32 / 175.).min(1.);
+    let strength = t * t * (3. - 2. * t);
     for y in 0..32 {
-        let [alpha, r, g, b] = match activity {
-            _ if upload || download => [255, 76, 180 + (frame * 7) as u8, 255],
-            Some(Activity::Sent) => [255, 100, 210, 255],
-            Some(Activity::Received) => [255, 95, 230, 150],
-            None if listening => [255, 90 - y as u8, 204 - 3 * y as u8, 255],
-            None if s.paused => [255, 255, 185, 60],
-            None if s.link.is_none() => [180, 175, 190, 210],
-            None => [255, 242, 245, 250],
+        let idle = if listening {
+            [255, 90 - y as u8, 204 - 3 * y as u8, 255]
+        } else if s.paused {
+            [255, 255, 185, 60]
+        } else if s.link.is_none() {
+            [180, 175, 190, 210]
+        } else {
+            [255, 242, 245, 250]
         };
         for x in 0..32 {
-            let coverage = if matches!(activity, Some(Activity::Sent | Activity::Received)) {
-                let row = if activity == Some(Activity::Received) {
-                    31 - y
-                } else {
-                    y
+            let dx = (x as f32 - 15.5).abs();
+            let dy = y as f32 - 14.5;
+            let pointer = dy > 3. && dx < dy * 0.68;
+            let mut pulse = 0.;
+            let [alpha, r, g, b] = if pointer && s.paused {
+                [255, 255, 185, 60]
+            } else if let Some((direction, bands)) = motion {
+                let r2 = dx * dx + dy * dy;
+                let band = [4. * 4., 7.7 * 7.7, 11.8 * 11.8].partition_point(|&edge| r2 > edge);
+                pulse = if pointer { 0.45 } else { bands[band] };
+                let alpha = (90. + 165. * pulse) as u8;
+                let crest = match direction {
+                    Activity::Sent => [
+                        alpha,
+                        (48. + 125. * pulse) as u8,
+                        (121. + 113. * pulse) as u8,
+                        255,
+                    ],
+                    Activity::Received => [
+                        alpha,
+                        (37. + 117. * pulse) as u8,
+                        255,
+                        (140. + 81. * pulse) as u8,
+                    ],
                 };
-                let pos = row - 10 + frame;
-                let dx = (x - 16i32).abs();
-                if (0..20).contains(&pos) && (dx <= 2 || (pos - dx).abs() <= 2 && dx <= 10) {
-                    16
-                } else {
-                    0
-                }
+                pulse *= strength;
+                std::array::from_fn(|i| {
+                    let base = idle[i] as f32;
+                    (base + (crest[i] as f32 - base) * strength).round() as u8
+                })
             } else {
-                // Supersample at the native tray size for smooth curves.
-                let mut hits = 0;
-                for sy in 0..4 {
-                    for sx in 0..4 {
-                        let px = x as f32 + (sx as f32 + 0.5) / 4.;
-                        let py = y as f32 + (sy as f32 + 0.5) / 4.;
-                        hits += u16::from(airdrop(px, py, s.paused && activity.is_none()));
-                    }
-                }
-                hits
+                idle
             };
-            if coverage != 0 {
-                let (r, g, b) =
-                    if s.paused && activity.is_none() && y >= 22 && (11..21).contains(&x) {
-                        (255, 185, 60)
-                    } else {
-                        (r, g, b)
-                    };
-                let i = (y * 32 + x) as usize * 4;
+            let mut hits = 0u16;
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let px = x as f32 + (sx as f32 + 0.5) / 4.;
+                    let py = y as f32 + (sy as f32 + 0.5) / 4.;
+                    hits += u16::from(airdrop(px, py, s.paused, pulse));
+                }
+            }
+            if hits != 0 {
+                let i = (y * 32 + x) * 4;
                 data[i..i + 4].copy_from_slice(&[
-                    ((alpha as u16 * coverage + 8) / 16) as u8,
+                    ((u16::from(alpha) * hits + 8) / 16) as u8,
                     r,
                     g,
                     b,
@@ -256,58 +288,37 @@ fn icon(s: &State, frame: i32) -> Icon {
         data,
     }
 }
-// The one-shot CLI sends heartbeats every 700 ms. Expire them even if
-// the process exits unexpectedly, without resetting motion on every tick.
-fn animation(s: &mut State, elapsed: Duration) -> (i32, Option<Duration>) {
+
+fn animation(s: &mut State, now: std::time::Instant) -> (u64, Option<Duration>) {
     let mut wait = None;
-    let mut schedule = |left: Duration| {
-        wait = Some(left.min(wait.unwrap_or(Duration::MAX)));
-    };
     if let Some((_, _, when)) = &s.transfer {
-        let left = Duration::from_millis(950).saturating_sub(when.elapsed());
+        let left = Duration::from_millis(950).saturating_sub(now.saturating_duration_since(*when));
         if left.is_zero() {
             s.transfer = None;
         } else {
-            schedule(left);
+            wait = Some(left);
         }
     }
-    if s.activity
-        .is_some_and(|(_, t)| t.elapsed() >= Duration::from_millis(1440))
-    {
+    if let Some((_, start)) = s.activity {
+        let elapsed = now.saturating_duration_since(start);
+        if elapsed < Duration::from_millis(RIPPLE_MS) {
+            let frame = elapsed.as_millis() as u64 / FRAME_MS * FRAME_MS;
+            let delay = Duration::from_millis(frame + FRAME_MS) - elapsed;
+            return (frame, Some(delay.min(wait.unwrap_or(delay))));
+        }
         s.activity = None;
     }
-    if s.downloaded
-        .is_some_and(|t| t.elapsed() >= Duration::from_millis(720))
-    {
-        s.downloaded = None;
-    }
-    let animate = s.incoming
-        || s.downloaded.is_some()
-        || matches!(s.transfer, Some((_, Phase::Upload | Phase::Download, _)));
-    let time = if animate {
-        Some(elapsed)
-    } else {
-        s.activity.map(|(_, t)| t.elapsed())
-    };
-    let mut frame = 0;
-    if let Some(time) = time {
-        let ms = time.as_millis() as u64;
-        frame = ((ms / 80) % 9) as i32;
-        schedule(Duration::from_millis(80 - ms % 80));
-    }
-    (frame, wait)
+    (0, wait)
 }
-
 pub async fn run(mut rx: watch::Receiver<State>) {
     let initial = rx.borrow().clone();
     let Ok(handle) = Tray(initial, 0).spawn().await else {
         eprintln!("No tray host available");
         return;
     };
-    let epoch = std::time::Instant::now();
     loop {
         let mut snapshot = rx.borrow_and_update().clone();
-        let (frame, wait) = animation(&mut snapshot, epoch.elapsed());
+        let (frame, wait) = animation(&mut snapshot, std::time::Instant::now());
         if handle
             .update(|t| *t = Tray(snapshot, frame))
             .await
@@ -322,25 +333,34 @@ pub async fn run(mut rx: watch::Receiver<State>) {
     }
 }
 #[test]
-fn icons_distinguish_direction() {
-    let mut state = State::default();
-    let idle = icon(&state, 0);
-    state.activity = Some((Activity::Sent, std::time::Instant::now()));
-    let sent = icon(&state, 0);
-    state.activity = Some((Activity::Received, std::time::Instant::now()));
-    assert_ne!(sent.data, icon(&state, 0).data);
-    assert_ne!(sent.data, idle.data);
-    let top = |i: Icon| {
-        i.data
-            .as_chunks::<128>()
-            .0
-            .iter()
-            .position(|row| row.iter().any(|b| *b != 0))
-            .unwrap()
-    };
-    assert_eq!(top(icon(&state, 8)), top(icon(&state, 0)) + 8);
-    state.activity = Some((Activity::Sent, std::time::Instant::now()));
-    assert_eq!(top(icon(&state, 8)) + 8, top(sent));
+fn ripples_reverse_and_stop_at_3500_ms() {
+    let start = std::time::Instant::now();
+    let mut s = State::default();
+    let idle = icon(&s, 0);
+    for (direction, expected) in [
+        (Activity::Sent, [0, 1, 2, 3]),
+        (Activity::Received, [3, 2, 1, 0]),
+    ] {
+        s.activity = Some((direction, start));
+        for (ms, band) in [75, 200, 350, 475].into_iter().zip(expected) {
+            let img = icon(&s, ms);
+            // Sample alpha along the vertical radius, center to outer arc.
+            let alphas = [14, 9, 5, 1].map(|y| img.data[(y * 32 + 16) * 4]);
+            assert_eq!(alphas[band], *alphas.iter().max().unwrap());
+            assert!(alphas[band] > 220);
+        }
+        assert_eq!(icon(&s, 75).data, icon(&s, 75 + PASS_MS).data);
+        assert_eq!(icon(&s, RIPPLE_MS).data, idle.data);
+        assert_eq!(
+            animation(&mut s, start + Duration::from_millis(3499)),
+            (3475, Some(Duration::from_millis(1)))
+        );
+        assert_eq!(
+            animation(&mut s, start + Duration::from_millis(3500)),
+            (0, None)
+        );
+        assert_eq!(icon(&s, 0).data, idle.data);
+    }
 }
 
 #[test]
@@ -395,23 +415,15 @@ fn blue_requires_a_live_receiver_and_transfers_expire() {
             .iter()
             .any(|&[a, r, g, b]| a == 255 && b > g && g > r)
     );
-    assert!(animation(&mut state, Duration::ZERO).1.is_none());
-    state.transfer = Some(("test".into(), Phase::Upload, std::time::Instant::now()));
-    let (frame, wait) = animation(&mut state, Duration::from_millis(320));
-    assert_eq!(frame, 4);
-    assert!(wait.is_some());
-    let up = icon(&state, frame);
-    assert_ne!(up.data, icon(&state, 0).data);
-    state.transfer = None;
-    state.incoming = true;
-    assert_ne!(up.data, icon(&state, frame).data);
-    state.incoming = false;
-    state.transfer = Some((
-        "test".into(),
-        Phase::Download,
-        std::time::Instant::now() - Duration::from_secs(2),
-    ));
-    assert!(animation(&mut state, Duration::ZERO).1.is_none());
+    let now = std::time::Instant::now();
+    assert!(animation(&mut state, now).1.is_none());
+    state.transfer = Some(("test".into(), Phase::Download, now));
+    assert!(
+        animation(&mut state, now + Duration::from_secs(2))
+            .1
+            .is_none()
+    );
+    assert!(state.transfer.is_none());
     assert_eq!(icon(&state, 0).data, ready.data);
     state.radio = None;
     state.transfer = Some(("test".into(), Phase::Listening, std::time::Instant::now()));

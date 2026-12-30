@@ -41,13 +41,22 @@ pub struct State {
     pub activity: Option<(Activity, Instant)>,
     pub cancel: Option<String>,
     pub transfer: Option<(String, Phase, Instant)>,
-    pub incoming: bool,
-    pub downloaded: Option<Instant>,
     pub sent: usize,
     pub received: usize,
 }
 pub type Shared = watch::Sender<State>;
 impl State {
+    // Heartbeats refresh the session, but only entering a transfer starts a ripple.
+    fn transfer_update(&mut self, id: &str, phase: Phase, now: Instant) {
+        if !matches!(&self.transfer, Some((old, previous, _)) if old == id && *previous == phase) {
+            match phase {
+                Phase::Upload => self.activity = Some((Activity::Sent, now)),
+                Phase::Download => self.activity = Some((Activity::Received, now)),
+                Phase::Searching | Phase::Listening => {}
+            }
+        }
+        self.transfer = Some((id.to_owned(), phase, now));
+    }
     pub fn status(&self) -> String {
         format!(
             "{} · {} · {} sent · {} received",
@@ -173,7 +182,7 @@ fn action(
                 return Ok("stop".into());
             }
             state.send_modify(|s| {
-                s.transfer = Some((id.to_owned(), phase, Instant::now()));
+                s.transfer_update(id, phase, Instant::now());
             })
         }
         "cancel" => state.send_modify(|s| s.cancel = s.transfer.take().map(|(id, _, _)| id)),
@@ -387,4 +396,18 @@ fn status_report() {
     assert!(s.report(true).contains("\x1b[1;34m↑"));
     assert!(s.report(true).contains("\x1b[1;32m↓"));
     assert!(s.report(true).contains('\x1b'));
+}
+
+#[test]
+fn transfer_heartbeat_does_not_restart_motion() {
+    let mut state = State::default();
+    let start = Instant::now();
+    state.transfer_update("a", Phase::Searching, start);
+    assert!(state.activity.is_none());
+    state.transfer_update("a", Phase::Upload, start);
+    let later = start + Duration::from_millis(700);
+    state.transfer_update("a", Phase::Upload, later);
+    assert!(matches!(state.activity,Some((Activity::Sent,t)) if t==start));
+    state.transfer_update("b", Phase::Download, later);
+    assert!(matches!(state.activity,Some((Activity::Received,t)) if t==later));
 }

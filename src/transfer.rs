@@ -230,10 +230,7 @@ pub async fn monitor(state: Shared) {
             } else {
                 failures += 1;
             }
-            state.send_modify(|s| {
-                s.radio = None;
-                s.incoming = false;
-            });
+            state.send_modify(|s| s.radio = None);
             if !state.borrow().listening {
                 break;
             }
@@ -593,16 +590,7 @@ async fn receive(
             r=receive_one(&mut events,&dir,auto_accept,ui)=>r,
             _=advert.closed()=>bail!("AirDrop discovery stopped"),
         };
-        let ReceiverUi::Continuous(state) = ui else {
-            return result;
-        };
-        state.send_modify(|s| {
-            s.incoming = false;
-            if result.is_ok() {
-                s.downloaded = Some(std::time::Instant::now());
-            }
-        });
-        if events.is_closed() {
+        if matches!(ui, ReceiverUi::Once(_)) || events.is_closed() {
             return result;
         }
         if let Err(e) = result {
@@ -671,7 +659,10 @@ async fn receive_one(
                     match ui {
                         ReceiverUi::Continuous(state) => state.send_modify(|s| {
                             s.allowed = crate::allowlist::entries();
-                            s.incoming = true;
+                            s.activity = Some((
+                                crate::service::Activity::Received,
+                                std::time::Instant::now(),
+                            ));
                         }),
                         ReceiverUi::Once(tx) => {
                             tx.send_replace("down");
