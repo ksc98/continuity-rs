@@ -40,7 +40,7 @@ pub enum Command {
     Receive {
         #[arg(long)]
         directory: Option<PathBuf>,
-        /// Accept the first valid file offer from any nearby sender without prompting.
+        /// Accept the first valid offer from any nearby sender without prompting.
         #[arg(long)]
         auto_accept: bool,
     },
@@ -313,6 +313,70 @@ async fn bind(
     opts.max_connections = 8;
     Ok(Receiver::bind(addr, &Identity::generate()?, opts).await?)
 }
+fn web_link(item: &str) -> Option<url::Url> {
+    if item.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let url = url::Url::parse(item).ok()?;
+    (matches!(url.scheme(), "https" | "http")
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then_some(url)
+}
+
+async fn save_items(dir: &std::path::Path, items: &[String]) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let path = dir.join(format!("Shared-{}.txt", uuid::Uuid::new_v4()));
+    let mut file = tokio::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .await?;
+    file.write_all(items.join("\n").as_bytes()).await?;
+    file.flush().await?;
+    println!("Saved shared items to {}", path.display());
+    Ok(())
+}
+
+async fn deliver_items(dir: &std::path::Path, items: &[String]) -> Result<()> {
+    // Preserve non-web data without invoking arbitrary protocol handlers.
+    let (links, other): (Vec<_>, Vec<_>) =
+        items.iter().cloned().partition(|s| web_link(s).is_some());
+    if links.len() > 8 {
+        return save_items(dir, items).await;
+    }
+    if !other.is_empty() {
+        save_items(dir, &other).await?;
+    }
+    if links.is_empty() {
+        return Ok(());
+    }
+    let urls: Vec<_> = links.iter().filter_map(|s| web_link(s)).collect();
+    for bin in ["google-chrome-stable", "google-chrome"] {
+        if let Ok(mut child) = Process::new(bin)
+            .arg("--new-tab")
+            .args(urls.iter().map(|url| url.as_str()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            match timeout(Duration::from_secs(2), child.wait()).await {
+                Ok(Ok(status)) if !status.success() => continue,
+                Ok(Err(_)) => continue,
+                _ => {
+                    println!("Sent {} link(s) to Chrome", urls.len());
+                    return Ok(());
+                }
+            }
+        }
+    }
+    eprintln!("Chrome unavailable. Saving the links as text.");
+    save_items(dir, &links).await
+}
+
 async fn receive(link: &Link, dir: Option<PathBuf>, auto_accept: bool) -> Result<()> {
     let dir = match dir {
         Some(d) => d,
@@ -320,7 +384,8 @@ async fn receive(link: &Link, dir: Option<PathBuf>, auto_accept: bool) -> Result
             .join("Downloads/Continuity"),
     };
     std::fs::create_dir_all(&dir)?;
-    let (rx, mut events) = bind(SocketAddrV6::new(link.addr, 0, 0, link.index), dir).await?;
+    let (rx, mut events) =
+        bind(SocketAddrV6::new(link.addr, 0, 0, link.index), dir.clone()).await?;
     let service = Service {
         instance: id(),
         host: id(),
@@ -338,25 +403,41 @@ async fn receive(link: &Link, dir: Option<PathBuf>, auto_accept: bool) -> Result
     while let Some(event) = events.recv().await {
         match event {
             ReceiverEvent::Request(req) => {
-                let Offer::Files(files) = &req.ask.offer else {
-                    req.decline();
-                    continue;
+                let (count, preview) = match &req.ask.offer {
+                    Offer::Files(files) => (
+                        files.len(),
+                        files
+                            .iter()
+                            .take(5)
+                            .map(|f| safe(&f.name))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ),
+                    Offer::Urls(items) => (
+                        items.len(),
+                        items
+                            .iter()
+                            .take(5)
+                            .map(|item| {
+                                web_link(item).map_or_else(
+                                    || "Save as text".into(),
+                                    |url| {
+                                        format!("Chrome · {}", url.origin().ascii_serialization())
+                                    },
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ),
                 };
-                if accepted.is_some() || files.is_empty() || files.len() > 128 {
+                if accepted.is_some() || !(1..=128).contains(&count) {
                     req.decline();
                     continue;
                 }
-                let names = files
-                    .iter()
-                    .take(5)
-                    .map(|f| safe(&f.name))
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                eprintln!("Incoming offer · {count} item(s)");
                 let question = format!(
-                    "Accept {} file(s) from {} (unverified)?\n{}",
-                    files.len(),
-                    safe(&req.ask.sender_computer_name),
-                    names
+                    "Accept {count} item(s) from {} (unverified)?\n{preview}",
+                    safe(&req.ask.sender_computer_name)
                 );
                 if auto_accept || confirm(&question).await {
                     accepted = Some(req.id);
@@ -364,6 +445,10 @@ async fn receive(link: &Link, dir: Option<PathBuf>, auto_accept: bool) -> Result
                 } else {
                     req.decline()
                 }
+            }
+            ReceiverEvent::Discovered { .. } => eprintln!("AirDrop discovery received"),
+            ReceiverEvent::Urls { id, urls } if Some(id) == accepted => {
+                return deliver_items(&dir, &urls).await;
             }
             ReceiverEvent::Received { id, paths } if Some(id) == accepted => {
                 println!("Received {} files", paths.len());
@@ -385,6 +470,25 @@ async fn receive(link: &Link, dir: Option<PathBuf>, auto_accept: bool) -> Result
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn preserves_non_web_shares() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert!(web_link("https://example.org/a?b=c#d").is_some());
+        let data = [
+            "file:///tmp/foo",
+            "javascript:alert(1)",
+            "--help",
+            "mailto:someone@example.org",
+            "shared text",
+            "https://foo@example.org",
+        ]
+        .map(String::from);
+        assert!(data.iter().all(|s| web_link(s).is_none()));
+        deliver_items(dir.path(), &data).await?;
+        let path = std::fs::read_dir(dir.path())?.next().unwrap()?.path();
+        assert_eq!(std::fs::read_to_string(path)?, data.join("\n"));
+        Ok(())
+    }
+    #[tokio::test]
     async fn transfer_round_trip() -> Result<()> {
         let root = tempfile::tempdir()?;
         let dst = root.path().join("received");
@@ -399,6 +503,31 @@ mod tests {
         let s = sender()?;
         let remote = s.discover(addr).await?.context("discovery failed")?;
         assert_eq!(remote.computer_name, computer_name());
+        let urls = vec!["https://example.org/".to_string()];
+        let payload = Payload::Urls(urls.clone());
+        let accept_urls = async {
+            let mut accepted = None;
+            while let Some(event) = events.recv().await {
+                match event {
+                    ReceiverEvent::Request(req) => {
+                        accepted = Some(req.id);
+                        req.accept();
+                    }
+                    ReceiverEvent::Urls { id, urls: received } => {
+                        assert_eq!(Some(id), accepted);
+                        assert_eq!(received, urls);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            panic!("missing URL event");
+        };
+        let (outcome, ()) = timeout(Duration::from_secs(10), async {
+            tokio::join!(s.send(addr, &payload, RECEIVER_FLAGS, None), accept_urls)
+        })
+        .await?;
+        assert_eq!(outcome?, Outcome::Delivered);
         for accept in [false, true] {
             let payload = Payload::Files(vec![src.clone()]);
             let transfer = s.send(addr, &payload, RECEIVER_FLAGS, None);

@@ -32,6 +32,7 @@ rustls = { version="0.23", default-features=false, features=["aws_lc_rs","std","
 owly-radio = "0.1.0"
 owly-airdrop = { version = "0.1.0", features = ["mdns"] }
 uuid = { version = "1", features = ["v4"] }
+url = "2"
 
 [dev-dependencies]
 tempfile = "3"
