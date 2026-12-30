@@ -125,7 +125,7 @@ pub async fn run(mut command: Command) -> Result<()> {
         ensure!(status.success(), "radio check failed");
         ensure!(
             std::path::Path::new(HELPER).is_file(),
-            "run just install-radio"
+            "run make install-radio"
         );
         return Ok(());
     }

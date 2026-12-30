@@ -28,7 +28,7 @@ The daemon watches iOS notifications and checks for missed changes after 15 seco
 
 ## Development
 
-Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` and `env -u WAYLAND_DISPLAY xvfb-run -a cargo test x11_roundtrip -- --ignored`. For live testing, use a dedicated paired phone, copy unique text and an image both ways, compare the destination bytes and confirm the counters stop after one transfer.
+Run `make check` for formatting, Clippy, unit tests and the X11 round trip under Xvfb. For live testing, use a dedicated paired phone, copy unique text and an image both ways, compare the destination bytes and confirm the counters stop after one transfer.
 
 Independent software, unaffiliated with Apple. MIT licensed.
 
@@ -39,8 +39,8 @@ The Linux app uses the [Owly Rust libraries](https://github.com/t4t5/omdrop-owl)
 Install the BlueZ and OpenSSL development files, system D-Bus development files and a C toolchain for the build. For transfers use BlueZ, a supported Wi-Fi adapter, NetworkManager, polkit and Zenity for graphical questions. Some exclusive-mode cards require hostapd. Use the following commands from this checkout.
 
 ```sh
-just install
-just install-radio
+make install
+make install-radio
 continuity drop doctor
 continuity drop send ./example.png
 continuity drop receive
