@@ -40,6 +40,9 @@ pub enum Command {
     Receive {
         #[arg(long)]
         directory: Option<PathBuf>,
+        /// Accept the first valid file offer from any nearby sender without prompting.
+        #[arg(long)]
+        auto_accept: bool,
     },
 }
 pub fn launch(send: bool) {
@@ -161,7 +164,10 @@ pub async fn run(mut command: Command) -> Result<()> {
         let transfer = async {
             match command {
                 Command::Send { paths } => send(&link, paths).await,
-                Command::Receive { directory } => receive(&link, directory).await,
+                Command::Receive {
+                    directory,
+                    auto_accept,
+                } => receive(&link, directory, auto_accept).await,
                 Command::Doctor => unreachable!(),
             }
         };
@@ -190,9 +196,18 @@ pub async fn run(mut command: Command) -> Result<()> {
 fn id() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..12].to_owned()
 }
+fn computer_name() -> String {
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    let name = safe(host.trim().split('.').next().unwrap_or_default());
+    if matches!(name.as_str(), "" | "(none)" | "localhost") {
+        "Continuity".into()
+    } else {
+        name
+    }
+}
 fn sender() -> Result<Sender> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    Ok(Sender::new(sender::Config::new("Continuity", id()))?)
+    Ok(Sender::new(sender::Config::new(computer_name(), id()))?)
 }
 /// An anonymous advertisement wakes nearby phones in Everyone mode.
 /// Retain the BlueZ handle only while choosing a receiver.
@@ -290,7 +305,7 @@ async fn bind(
     dir: PathBuf,
 ) -> Result<(Receiver, tokio::sync::mpsc::Receiver<ReceiverEvent>)> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let mut cfg = receiver::Config::new("Continuity");
+    let mut cfg = receiver::Config::new(computer_name());
     cfg.ask_timeout = Duration::from_secs(40);
     cfg.limits.extract.max_total = 2 << 30;
     cfg.limits.extract.max_entries = 512;
@@ -298,7 +313,7 @@ async fn bind(
     opts.max_connections = 8;
     Ok(Receiver::bind(addr, &Identity::generate()?, opts).await?)
 }
-async fn receive(link: &Link, dir: Option<PathBuf>) -> Result<()> {
+async fn receive(link: &Link, dir: Option<PathBuf>, auto_accept: bool) -> Result<()> {
     let dir = match dir {
         Some(d) => d,
         None => PathBuf::from(std::env::var_os("HOME").context("missing HOME")?)
@@ -315,7 +330,10 @@ async fn receive(link: &Link, dir: Option<PathBuf>) -> Result<()> {
     };
     let _server = AbortOnDropHandle::new(tokio::spawn(rx.run()));
     let _advert = link.mdns().register(service).await?;
-    eprintln!("Select Continuity in the AirDrop share sheet.");
+    eprintln!("Select {} in the AirDrop share sheet.", computer_name());
+    if auto_accept {
+        eprintln!("Auto-accepting one offer from any nearby sender.");
+    }
     let mut accepted = None;
     while let Some(event) = events.recv().await {
         match event {
@@ -340,7 +358,7 @@ async fn receive(link: &Link, dir: Option<PathBuf>) -> Result<()> {
                     safe(&req.ask.sender_computer_name),
                     names
                 );
-                if confirm(&question).await {
+                if auto_accept || confirm(&question).await {
                     accepted = Some(req.id);
                     req.accept()
                 } else {
@@ -380,7 +398,7 @@ mod tests {
         let _task = AbortOnDropHandle::new(tokio::spawn(rx.run()));
         let s = sender()?;
         let remote = s.discover(addr).await?.context("discovery failed")?;
-        assert_eq!(remote.computer_name, "Continuity");
+        assert_eq!(remote.computer_name, computer_name());
         for accept in [false, true] {
             let payload = Payload::Files(vec![src.clone()]);
             let transfer = s.send(addr, &payload, RECEIVER_FLAGS, None);
