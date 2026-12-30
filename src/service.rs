@@ -120,7 +120,15 @@ fn action(
                 .collect::<Vec<_>>()
                 .join("\n"));
         }
-        "pause" | "resume" => state.send_modify(|s| s.paused = verb == "pause"),
+        "pause" | "resume" | "toggle" => state.send_modify(|s| {
+            s.paused = match verb {
+                "toggle" => !s.paused,
+                _ => verb == "pause",
+            };
+            if !matches!(s.activity, Some((Activity::Transfer, _))) {
+                s.activity = None;
+            }
+        }),
         "clear" => state.send_modify(|s| s.history.entries.clear()),
         "restore" | "pin" | "delete" => {
             let id = arg.parse()?;

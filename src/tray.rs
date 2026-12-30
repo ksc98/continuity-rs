@@ -17,6 +17,10 @@ fn item(label: &str, cmd: String) -> MenuItem<Tray> {
     .into()
 }
 impl ksni::Tray for Tray {
+    fn activate(&mut self, _x: i32, _y: i32) {
+        // Let the service toggle its current state even if the tray is still refreshing.
+        service::send("toggle".into());
+    }
     fn id(&self) -> String {
         "continuity".into()
     }
@@ -169,4 +173,15 @@ fn icons_distinguish_direction() {
     state.activity = Some((Activity::Received, std::time::Instant::now()));
     assert_ne!(sent.data, icon(&state).data);
     assert_ne!(sent.data, idle.data);
+}
+
+#[test]
+fn pause_is_visible_even_when_disconnected() {
+    let mut state = State::default();
+    let disconnected = icon(&state);
+    state.paused = true;
+    let paused = icon(&state);
+    assert_ne!(paused.data, disconnected.data);
+    state.link = Some("Wi-Fi");
+    assert_eq!(icon(&state).data, paused.data);
 }
