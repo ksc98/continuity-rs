@@ -8,6 +8,7 @@ mod phone;
 mod proximity;
 mod receiver;
 mod service;
+mod share;
 mod speed;
 mod transfer;
 mod tray;

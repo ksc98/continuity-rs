@@ -22,6 +22,7 @@ const BOARD: &str = "com.apple.coredevice.pasteboardservice";
 const CHANGED: &str = "com.apple.pasteboard.notify.changed";
 type Proxy = RemoteNotificationProxyClient<Box<dyn ReadWrite>>;
 pub struct Phone {
+    _share: Option<AbortOnDropHandle<()>>,
     client: RemoteXpcClient<Box<dyn ReadWrite>>,
     seen: Option<Value>,
     pub events: watch::Receiver<()>,
@@ -73,6 +74,7 @@ impl Phone {
         }));
         let client = t.xpc(BOARD).await?;
         let mut phone = Self {
+            _share: None,
             client,
             events,
             seen: None,
@@ -80,6 +82,9 @@ impl Phone {
             connection,
         };
         phone.seen = phone.pull("allPromised").await?.as_ref().and_then(stamp);
+        phone._share = crate::share::start(t, kind)
+            .map_err(|e| eprintln!("Tunnel sharing unavailable: {e}"))
+            .ok();
         Ok(phone)
     }
     async fn pull(&mut self, policy: &str) -> Result<Option<Value>> {
