@@ -166,25 +166,43 @@ fn parse_link(line: &str) -> Result<Link> {
 async fn interactive(command: Command, link: &Link, identity: &str) -> Result<()> {
     let mut ticker = tokio::time::interval(Duration::from_millis(700));
     let session_id = id();
+    let (progress, mut phase) = tokio::sync::watch::channel("search");
     let transfer = async {
         match command {
-            Command::Send { paths } => send(link, paths).await,
+            Command::Send { paths } => send(link, paths, progress.clone()).await,
             Command::Receive {
                 directory,
                 auto_accept,
-            } => receive(link, directory, auto_accept, identity, None).await,
+            } => {
+                receive(
+                    link,
+                    directory,
+                    auto_accept,
+                    identity,
+                    ReceiverUi::Once(&progress),
+                )
+                .await
+            }
             Command::Doctor => unreachable!(),
         }
     };
     tokio::pin!(transfer);
     loop {
-        tokio::select! {
-            result = &mut transfer => return result,
-            _ = ticker.tick() => {
-                let msg=format!("transfer {session_id}");
-                if let Ok(Ok(response))=timeout(Duration::from_millis(200),crate::service::request(&msg)).await
-                    && response=="stop"{return Ok(())}
-            }
+        let done = tokio::select! {
+            result = &mut transfer => Some(result),
+            _ = ticker.tick() => None,
+            _ = phase.changed()=>None,
+        };
+        // Send a final update even if a small transfer beat the first tick.
+        let msg = format!("transfer {session_id} {}", *phase.borrow_and_update());
+        if let Ok(Ok(response)) =
+            timeout(Duration::from_millis(200), crate::service::request(&msg)).await
+            && response == "stop"
+        {
+            return Ok(());
+        }
+        if let Some(result) = done {
+            return result;
         }
     }
 }
@@ -212,7 +230,10 @@ pub async fn monitor(state: Shared) {
             } else {
                 failures += 1;
             }
-            state.send_modify(|s| s.radio = None);
+            state.send_modify(|s| {
+                s.radio = None;
+                s.incoming = false;
+            });
             if !state.borrow().listening {
                 break;
             }
@@ -278,7 +299,9 @@ async fn radio_session(session: Session<'_>) -> Result<()> {
         let first = lines.next_line().await?.context("radio setup failed")?;
         let link = parse_link(&first)?;
         match session {
-            Session::Listen(s) => receive(&link, None, false, &identity, Some(s)).await,
+            Session::Listen(s) => {
+                receive(&link, None, false, &identity, ReceiverUi::Continuous(s)).await
+            }
             Session::Once(cmd) => interactive(cmd, &link, &identity).await,
         }
     };
@@ -367,7 +390,11 @@ async fn advertise() -> Result<bluer::adv::AdvertisementHandle> {
     };
     Ok(adapter.advertise(advert).await?)
 }
-async fn send(link: &Link, paths: Vec<PathBuf>) -> Result<()> {
+async fn send(
+    link: &Link,
+    paths: Vec<PathBuf>,
+    phase: tokio::sync::watch::Sender<&'static str>,
+) -> Result<()> {
     let sender = sender()?;
     let beacon = advertise()
         .await
@@ -418,7 +445,10 @@ async fn send(link: &Link, paths: Vec<PathBuf>) -> Result<()> {
         let mut previous = 0;
         while let Some(event) = rx.recv().await {
             match event {
-                Event::Accepted => eprintln!("Accepted"),
+                Event::Accepted => {
+                    phase.send_replace("up");
+                    eprintln!("Accepted");
+                }
                 Event::Progress(p) => {
                     let percent = p.sent.saturating_mul(100) / p.total.max(1);
                     if percent >= previous + 5 {
@@ -517,12 +547,17 @@ async fn deliver_items(dir: &std::path::Path, items: &[String]) -> Result<()> {
     save_items(dir, &links).await
 }
 
+#[derive(Clone, Copy)]
+enum ReceiverUi<'a> {
+    Once(&'a tokio::sync::watch::Sender<&'static str>),
+    Continuous(&'a Shared),
+}
 async fn receive(
     link: &Link,
     dir: Option<PathBuf>,
     auto_accept: bool,
     identity: &str,
-    state: Option<&Shared>,
+    ui: ReceiverUi<'_>,
 ) -> Result<()> {
     let dir = match dir {
         Some(d) => d,
@@ -545,15 +580,29 @@ async fn receive(
     if auto_accept {
         eprintln!("Auto-accepting one offer from any nearby sender.");
     }
-    if let Some(state) = state {
-        state.send_modify(|s| s.radio = Some(format!("{} {}", link.index, link.addr)));
+    match ui {
+        ReceiverUi::Continuous(state) => {
+            state.send_modify(|s| s.radio = Some(format!("{} {}", link.index, link.addr)))
+        }
+        ReceiverUi::Once(tx) => {
+            tx.send_replace("listen");
+        }
     }
     loop {
         let result = tokio::select! {
-            r=receive_one(&mut events,&dir,auto_accept,state)=>r,
+            r=receive_one(&mut events,&dir,auto_accept,ui)=>r,
             _=advert.closed()=>bail!("AirDrop discovery stopped"),
         };
-        if state.is_none() || events.is_closed() {
+        let ReceiverUi::Continuous(state) = ui else {
+            return result;
+        };
+        state.send_modify(|s| {
+            s.incoming = false;
+            if result.is_ok() {
+                s.downloaded = Some(std::time::Instant::now());
+            }
+        });
+        if events.is_closed() {
             return result;
         }
         if let Err(e) = result {
@@ -565,7 +614,7 @@ async fn receive_one(
     events: &mut tokio::sync::mpsc::Receiver<ReceiverEvent>,
     dir: &std::path::Path,
     auto_accept: bool,
-    state: Option<&Shared>,
+    ui: ReceiverUi<'_>,
 ) -> Result<()> {
     let mut accepted = None;
     while let Some(event) = events.recv().await {
@@ -619,14 +668,14 @@ async fn receive_one(
                     .await
                     .unwrap_or(false)
                 {
-                    if let Some(state) = state {
-                        state.send_modify(|s| {
+                    match ui {
+                        ReceiverUi::Continuous(state) => state.send_modify(|s| {
                             s.allowed = crate::allowlist::entries();
-                            s.activity = Some((
-                                crate::service::Activity::Transfer,
-                                std::time::Instant::now(),
-                            ));
-                        });
+                            s.incoming = true;
+                        }),
+                        ReceiverUi::Once(tx) => {
+                            tx.send_replace("down");
+                        }
                     }
                     accepted = Some(req.id);
                     req.accept()
@@ -790,16 +839,18 @@ async fn repeated_approved_transfers() {
     let sender =
         Sender::with_client_identity(sender::Config::new("Sender", id()), Some(&client)).unwrap();
     let payload = Payload::Urls(vec!["test string".into()]);
+    let (phase, _) = tokio::sync::watch::channel("listen");
     for _ in 0..2 {
         let (sent, received) = timeout(Duration::from_secs(4), async {
             tokio::join!(
                 sender.send(addr, &payload, RECEIVER_FLAGS, None),
-                receive_one(&mut events, dst.path(), false, None)
+                receive_one(&mut events, dst.path(), false, ReceiverUi::Once(&phase))
             )
         })
         .await
         .unwrap();
         received.unwrap();
+        assert_eq!(*phase.borrow(), "down");
         assert_eq!(sent.unwrap(), Outcome::Delivered);
     }
     assert_eq!(dst.path().read_dir().unwrap().count(), 2);

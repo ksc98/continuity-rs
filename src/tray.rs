@@ -1,4 +1,4 @@
-use crate::service::{self, Activity, State};
+use crate::service::{self, Activity, Phase, State};
 use ksni::{
     Icon, MenuItem, TrayMethods,
     menu::{CheckmarkItem, StandardItem, SubMenu},
@@ -76,8 +76,7 @@ impl ksni::Tray for Tray {
             }
             .into(),
         ];
-        let busy =
-            self.0.transfer.is_some() && matches!(self.0.activity, Some((Activity::Transfer, _)));
+        let busy = self.0.transfer.is_some();
         menu.push(
             CheckmarkItem {
                 label: "Always receive AirDrop".into(),
@@ -149,48 +148,105 @@ impl ksni::Tray for Tray {
         menu
     }
 }
+// Mirror one half of the AirDrop glyph around its vertical axis. The three
+// arcs stop 42° from vertical, leaving room for the pointer or pause bars.
+fn airdrop(x: f32, y: f32, paused: bool) -> bool {
+    let x = (x - 16.).abs();
+    let y = y - 15.;
+    let r2 = x * x + y * y;
+    if r2 <= 2.25 * 2.25 {
+        return true;
+    }
+    let (sin, cos) = (0.6691, 0.7431);
+    let inside_gap = x * cos < y * sin;
+    for radius in [5.6, 9.75, 13.9] {
+        let half = 1.12;
+        if inside_gap {
+            let dx = x - radius * sin;
+            let dy = y - radius * cos;
+            if dx * dx + dy * dy <= half * half {
+                return true;
+            }
+        } else if ((radius - half) * (radius - half)..=(radius + half) * (radius + half))
+            .contains(&r2)
+        {
+            return true;
+        }
+    }
+    if paused {
+        (1.1..=4.1).contains(&x) && (7.0..=15.5).contains(&y)
+    } else {
+        // Rounded triangle, with a circular cap at each corner.
+        let t = ((x * 6.4 + (y - 5.6) * 9.) / (6.4 * 6.4 + 81.)).clamp(0., 1.);
+        let dx = x - t * 6.4;
+        let dy = y - 5.6 - t * 9.;
+        (x <= 6.4 && y >= 5.6 + x * 9. / 6.4 && y <= 15.6) || dx * dx + dy * dy <= 1.
+    }
+}
+
 fn icon(s: &State, frame: i32) -> Icon {
     let mut data = vec![0; 32 * 32 * 4];
-    let color = match s.activity.map(|a| a.0) {
-        Some(Activity::Transfer) => [255, 255, 170, 60],
-        Some(Activity::Sent) => [255, 100, 210, 255],
-        Some(Activity::Received) => [255, 95, 230, 150],
-        None if s.paused => [255, 255, 185, 60],
-        None if s.link.is_none() => [160, 170, 170, 170],
-        _ => [255, 242, 245, 250],
+    let phase = s.transfer.as_ref().map(|(_, phase, _)| *phase);
+    let listening = (s.listening && s.radio.is_some()) || phase == Some(Phase::Listening);
+    let download = s.incoming || s.downloaded.is_some() || phase == Some(Phase::Download);
+    let upload = phase == Some(Phase::Upload);
+    let activity = if upload {
+        Some(Activity::Sent)
+    } else if download {
+        Some(Activity::Received)
+    } else {
+        s.activity.map(|a| a.0)
     };
-    for y in 0i32..32 {
-        for x in 0i32..32 {
-            let row = if matches!(s.activity, Some((Activity::Received, _))) {
-                31 - y
-            } else {
-                y
-            };
-            if matches!(s.activity, Some((Activity::Sent | Activity::Received, _))) {
+    for y in 0..32 {
+        let [alpha, r, g, b] = match activity {
+            _ if upload || download => [255, 76, 180 + (frame * 7) as u8, 255],
+            Some(Activity::Sent) => [255, 100, 210, 255],
+            Some(Activity::Received) => [255, 95, 230, 150],
+            None if listening => [255, 90 - y as u8, 204 - 3 * y as u8, 255],
+            None if s.paused => [255, 255, 185, 60],
+            None if s.link.is_none() => [180, 175, 190, 210],
+            None => [255, 242, 245, 250],
+        };
+        for x in 0..32 {
+            let coverage = if matches!(activity, Some(Activity::Sent | Activity::Received)) {
+                let row = if activity == Some(Activity::Received) {
+                    31 - y
+                } else {
+                    y
+                };
                 let pos = row - 10 + frame;
-                let dx = (x - 16).abs();
+                let dx = (x - 16i32).abs();
                 if (0..20).contains(&pos) && (dx <= 2 || (pos - dx).abs() <= 2 && dx <= 10) {
-                    let i = (y * 32 + x) as usize * 4;
-                    data[i..i + 4].copy_from_slice(&color);
+                    16
+                } else {
+                    0
                 }
-                continue;
-            }
-            let edge = (5..27).contains(&x)
-                && (5..30).contains(&y)
-                && (!(8..24).contains(&x) || !(8..27).contains(&y));
-            let tab = (10..22).contains(&x) && (2..10).contains(&y);
-            let inside = if s.activity.is_some() {
-                (12..24).contains(&row)
-                    && ((14..18).contains(&x)
-                        || ((row - 12) - (x - 16).abs()).abs() < 2 && row < 19)
-            } else if s.paused {
-                (14..23).contains(&y) && matches!(x,11..=13|18..=20)
             } else {
-                (11..21).contains(&x) && matches!(y,14..=15|20..=21)
+                // Supersample at the native tray size for smooth curves.
+                let mut hits = 0;
+                for sy in 0..4 {
+                    for sx in 0..4 {
+                        let px = x as f32 + (sx as f32 + 0.5) / 4.;
+                        let py = y as f32 + (sy as f32 + 0.5) / 4.;
+                        hits += u16::from(airdrop(px, py, s.paused && activity.is_none()));
+                    }
+                }
+                hits
             };
-            if edge || tab || inside {
+            if coverage != 0 {
+                let (r, g, b) =
+                    if s.paused && activity.is_none() && y >= 22 && (11..21).contains(&x) {
+                        (255, 185, 60)
+                    } else {
+                        (r, g, b)
+                    };
                 let i = (y * 32 + x) as usize * 4;
-                data[i..i + 4].copy_from_slice(&color)
+                data[i..i + 4].copy_from_slice(&[
+                    ((alpha as u16 * coverage + 8) / 16) as u8,
+                    r,
+                    g,
+                    b,
+                ]);
             }
         }
     }
@@ -200,32 +256,58 @@ fn icon(s: &State, frame: i32) -> Icon {
         data,
     }
 }
+// The one-shot CLI sends heartbeats every 700 ms. Expire them even if
+// the process exits unexpectedly, without resetting motion on every tick.
+fn animation(s: &mut State, elapsed: Duration) -> (i32, Option<Duration>) {
+    let mut wait = None;
+    let mut schedule = |left: Duration| {
+        wait = Some(left.min(wait.unwrap_or(Duration::MAX)));
+    };
+    if let Some((_, _, when)) = &s.transfer {
+        let left = Duration::from_millis(950).saturating_sub(when.elapsed());
+        if left.is_zero() {
+            s.transfer = None;
+        } else {
+            schedule(left);
+        }
+    }
+    if s.activity
+        .is_some_and(|(_, t)| t.elapsed() >= Duration::from_millis(1440))
+    {
+        s.activity = None;
+    }
+    if s.downloaded
+        .is_some_and(|t| t.elapsed() >= Duration::from_millis(720))
+    {
+        s.downloaded = None;
+    }
+    let animate = s.incoming
+        || s.downloaded.is_some()
+        || matches!(s.transfer, Some((_, Phase::Upload | Phase::Download, _)));
+    let time = if animate {
+        Some(elapsed)
+    } else {
+        s.activity.map(|(_, t)| t.elapsed())
+    };
+    let mut frame = 0;
+    if let Some(time) = time {
+        let ms = time.as_millis() as u64;
+        frame = ((ms / 80) % 9) as i32;
+        schedule(Duration::from_millis(80 - ms % 80));
+    }
+    (frame, wait)
+}
+
 pub async fn run(mut rx: watch::Receiver<State>) {
     let initial = rx.borrow().clone();
     let Ok(handle) = Tray(initial, 0).spawn().await else {
         eprintln!("No tray host available");
         return;
     };
+    let epoch = std::time::Instant::now();
     loop {
         let mut snapshot = rx.borrow_and_update().clone();
-        let mut frame = 0;
-        let mut wait = None;
-        if let Some((kind, when)) = snapshot.activity {
-            let elapsed = when.elapsed();
-            let next = match kind {
-                Activity::Transfer => Duration::from_millis(950),
-                _ => {
-                    let step = (elapsed.as_millis() / 80).min(18) as u64;
-                    frame = (step % 9) as i32;
-                    Duration::from_millis((step + 1).min(18) * 80)
-                }
-            };
-            if elapsed >= next {
-                snapshot.activity = None;
-            } else {
-                wait = Some(next - elapsed);
-            }
-        }
+        let (frame, wait) = animation(&mut snapshot, epoch.elapsed());
         if handle
             .update(|t| *t = Tray(snapshot, frame))
             .await
@@ -292,4 +374,46 @@ fn always_receive_is_independent_of_clipboard_pause() {
             !listening
         );
     }
+}
+
+#[test]
+fn blue_requires_a_live_receiver_and_transfers_expire() {
+    let mut state = State {
+        listening: true,
+        link: Some(Default::default()),
+        ..Default::default()
+    };
+    let starting = icon(&state, 0);
+    state.radio = Some("ready".into());
+    let ready = icon(&state, 0);
+    assert_ne!(starting.data, ready.data);
+    assert!(
+        ready
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|&[a, r, g, b]| a == 255 && b > g && g > r)
+    );
+    assert!(animation(&mut state, Duration::ZERO).1.is_none());
+    state.transfer = Some(("test".into(), Phase::Upload, std::time::Instant::now()));
+    let (frame, wait) = animation(&mut state, Duration::from_millis(320));
+    assert_eq!(frame, 4);
+    assert!(wait.is_some());
+    let up = icon(&state, frame);
+    assert_ne!(up.data, icon(&state, 0).data);
+    state.transfer = None;
+    state.incoming = true;
+    assert_ne!(up.data, icon(&state, frame).data);
+    state.incoming = false;
+    state.transfer = Some((
+        "test".into(),
+        Phase::Download,
+        std::time::Instant::now() - Duration::from_secs(2),
+    ));
+    assert!(animation(&mut state, Duration::ZERO).1.is_none());
+    assert_eq!(icon(&state, 0).data, ready.data);
+    state.radio = None;
+    state.transfer = Some(("test".into(), Phase::Listening, std::time::Instant::now()));
+    assert_eq!(icon(&state, 0).data, ready.data);
 }

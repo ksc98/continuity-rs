@@ -21,7 +21,13 @@ use tokio::{
 pub enum Activity {
     Sent,
     Received,
-    Transfer,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Searching,
+    Listening,
+    Upload,
+    Download,
 }
 #[derive(Clone, Default)]
 pub struct State {
@@ -34,7 +40,9 @@ pub struct State {
     pub history: History,
     pub activity: Option<(Activity, Instant)>,
     pub cancel: Option<String>,
-    pub transfer: Option<String>,
+    pub transfer: Option<(String, Phase, Instant)>,
+    pub incoming: bool,
+    pub downloaded: Option<Instant>,
     pub sent: usize,
     pub received: usize,
 }
@@ -101,7 +109,6 @@ impl State {
         match direction {
             Activity::Sent => self.sent += 1,
             Activity::Received => self.received += 1,
-            Activity::Transfer => {}
         }
         self.activity = Some((direction, Instant::now()));
         self.history.remember(clip)
@@ -155,15 +162,21 @@ fn action(
             state.send_modify(|s| s.allowed = crate::allowlist::entries());
         }
         "transfer" => {
-            if state.borrow().cancel.as_deref() == Some(arg) {
+            let (id, phase) = arg.split_once(' ').unwrap_or((arg, "search"));
+            let phase = match phase {
+                "listen" => Phase::Listening,
+                "up" => Phase::Upload,
+                "down" => Phase::Download,
+                _ => Phase::Searching,
+            };
+            if state.borrow().cancel.as_deref() == Some(id) {
                 return Ok("stop".into());
             }
             state.send_modify(|s| {
-                s.transfer = Some(arg.to_owned());
-                s.activity = Some((Activity::Transfer, Instant::now()));
+                s.transfer = Some((id.to_owned(), phase, Instant::now()));
             })
         }
-        "cancel" => state.send_modify(|s| s.cancel = s.transfer.take()),
+        "cancel" => state.send_modify(|s| s.cancel = s.transfer.take().map(|(id, _, _)| id)),
         "status" => return Ok(state.borrow().report(arg == "color")),
         "history" => {
             return Ok(state
@@ -192,9 +205,7 @@ fn action(
                 "toggle" => !s.paused,
                 _ => verb == "pause",
             };
-            if !matches!(s.activity, Some((Activity::Transfer, _))) {
-                s.activity = None;
-            }
+            s.activity = None;
         }),
         "clear" => state.send_modify(|s| s.history.entries.clear()),
         "restore" | "pin" | "delete" => {
