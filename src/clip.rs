@@ -50,16 +50,6 @@ impl Clip {
         out.add(mime, data);
         out
     }
-    pub fn label(&self) -> String {
-        if let Some(text) = self.text() {
-            return text.chars().filter(|c| !c.is_control()).take(60).collect();
-        }
-        format!(
-            "{} · {} KiB",
-            self.iter().next().map_or("Data", |v| v.0),
-            self.size().div_ceil(1024)
-        )
-    }
 }
 
 fn archived_text(v: &Value) -> Option<String> {

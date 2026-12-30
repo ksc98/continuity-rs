@@ -38,25 +38,6 @@ impl ksni::Tray for Tray {
         vec![icon(&self.0, self.1)]
     }
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let mut history = Vec::new();
-        for e in self.0.history.list() {
-            let label = format!("{}{}", if e.pinned { "★ " } else { "" }, e.clip.label());
-            let mut entry = SubMenu {
-                label: label.replace('_', "__"),
-                submenu: vec![
-                    item("Restore", format!("restore {}", e.id)),
-                    item(
-                        if e.pinned { "Unpin" } else { "Pin" },
-                        format!("pin {}", e.id),
-                    ),
-                    item("Delete", format!("delete {}", e.id)),
-                ],
-                ..Default::default()
-            };
-            entry.icon_data = e.preview().to_vec();
-            history.push(entry.into());
-        }
-        history.push(item("Clear all", "clear".into()));
         let mut menu = vec![
             StandardItem {
                 label: self.0.status(),
@@ -69,12 +50,6 @@ impl ksni::Tray for Tray {
             } else {
                 item("Pause sync", "pause".into())
             },
-            SubMenu {
-                label: "Clipboard history".into(),
-                submenu: history,
-                ..Default::default()
-            }
-            .into(),
         ];
         let busy = self.0.transfer.is_some();
         menu.push(

@@ -1,9 +1,7 @@
 //! The session task is the only writer to the device. Local selection changes
 //! coalesce while a device is slow. Every reconnect starts with a new baseline.
 use crate::{
-    clip::Clip,
     desktop::{Changes, Desktop},
-    history::History,
     phone::{Connection, Phone},
 };
 use anyhow::{Context, Result, bail};
@@ -37,7 +35,6 @@ pub struct State {
     pub shutting_down: bool,
     pub radio: Option<String>,
     pub allowed: Vec<(String, String)>,
-    pub history: History,
     pub activity: Option<(Activity, Instant)>,
     pub cancel: Option<String>,
     pub transfer: Option<(String, Phase, Instant)>,
@@ -114,13 +111,12 @@ impl State {
         }
         out
     }
-    fn record(&mut self, direction: Activity, clip: Clip) {
+    fn record(&mut self, direction: Activity) {
         match direction {
             Activity::Sent => self.sent += 1,
             Activity::Received => self.received += 1,
         }
         self.activity = Some((direction, Instant::now()));
-        self.history.remember(clip)
     }
 }
 fn socket() -> Result<PathBuf> {
@@ -147,12 +143,7 @@ pub fn send(line: String) {
         let _ = request(&line).await;
     });
 }
-fn action(
-    cmd: &str,
-    state: &Shared,
-    desktop: &Desktop,
-    restore: &watch::Sender<Option<Clip>>,
-) -> Result<String> {
+fn action(cmd: &str, state: &Shared) -> Result<String> {
     let (verb, arg) = cmd.split_once(' ').unwrap_or((cmd, ""));
     match verb {
         "airdrop-link" => return Ok(state.borrow().radio.clone().unwrap_or_default()),
@@ -187,28 +178,6 @@ fn action(
         }
         "cancel" => state.send_modify(|s| s.cancel = s.transfer.take().map(|(id, _, _)| id)),
         "status" => return Ok(state.borrow().report(arg == "color")),
-        "history" => {
-            return Ok(state
-                .borrow()
-                .history
-                .list()
-                .filter(|e| {
-                    e.clip
-                        .text()
-                        .is_some_and(|s| s.to_lowercase().contains(&arg.to_lowercase()))
-                        || e.clip.label().to_lowercase().contains(&arg.to_lowercase())
-                })
-                .map(|e| {
-                    format!(
-                        "{} {}{}",
-                        e.id,
-                        if e.pinned { "* " } else { "" },
-                        e.clip.label()
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n"));
-        }
         "pause" | "resume" | "toggle" => state.send_modify(|s| {
             s.paused = match verb {
                 "toggle" => !s.paused,
@@ -216,43 +185,15 @@ fn action(
             };
             s.activity = None;
         }),
-        "clear" => state.send_modify(|s| s.history.entries.clear()),
-        "restore" | "pin" | "delete" => {
-            let id = arg.parse()?;
-            let clip = state
-                .borrow()
-                .history
-                .find(id)
-                .context("history entry expired")?
-                .clip
-                .clone();
-            match verb {
-                "restore" => {
-                    desktop.publish(&clip)?;
-                    restore.send_replace(Some(clip));
-                }
-                "pin" => state.send_modify(|s| {
-                    if let Some(e) = s.history.entries.iter_mut().find(|e| e.id == id) {
-                        e.pinned = !e.pinned
-                    }
-                }),
-                _ => state.send_modify(|s| s.history.entries.retain(|e| e.id != id)),
-            }
-        }
         _ => bail!("unknown action"),
     }
     Ok("ok".into())
 }
-async fn serve(
-    mut conn: UnixStream,
-    state: Shared,
-    desktop: Desktop,
-    restore: watch::Sender<Option<Clip>>,
-) -> Result<()> {
+async fn serve(mut conn: UnixStream, state: Shared) -> Result<()> {
     let mut msg = String::new();
     (&mut conn).take(4097).read_to_string(&mut msg).await?;
     anyhow::ensure!(msg.len() <= 4096, "request too long");
-    let reply = action(&msg, &state, &desktop, &restore).unwrap_or_else(|e| format!("error {e}"));
+    let reply = action(&msg, &state).unwrap_or_else(|e| format!("error {e}"));
     conn.write_all(reply.as_bytes()).await?;
     Ok(())
 }
@@ -279,11 +220,10 @@ pub async fn run(usb: bool) -> Result<()> {
         }
     };
     tokio::pin!(shutdown);
-    let (restore, mut restores) = watch::channel(None);
     let (outgoing, events) = watch::channel(None);
     tokio::spawn(crate::tray::run(rx));
     tokio::spawn(crate::proximity::monitor());
-    let worker = synchronize(usb, desktop.clone(), state.clone(), events);
+    let worker = synchronize(usb, desktop, state.clone(), events);
     tokio::pin!(worker);
     loop {
         let next = tokio::select! {
@@ -298,13 +238,9 @@ pub async fn run(usb: bool) -> Result<()> {
                 changed.context("desktop watcher stopped")?;
                 changes.borrow_and_update().clone()
             }
-            changed = restores.changed() => {
-                changed?;
-                restores.borrow_and_update().clone()
-            }
             client = listener.accept() => {
                 let (conn, _) = client?;
-                let future = serve(conn, state.clone(), desktop.clone(), restore.clone());
+                let future = serve(conn, state.clone());
                 tokio::spawn(timeout(Duration::from_secs(3), future));
                 continue
             }
@@ -312,9 +248,6 @@ pub async fn run(usb: bool) -> Result<()> {
         if state.borrow().paused {
             outgoing.send_replace(None);
             continue;
-        }
-        if let Some(clip) = &next {
-            state.send_modify(|s| s.history.remember(clip.clone()))
         }
         outgoing.send_replace(next);
     }
@@ -350,7 +283,7 @@ async fn session(
                 if let Some(clip) = latest && !state.borrow().paused
                     && (clip.text().is_some() || clip.get(crate::clip::PNG).is_some()) {
                     timeout(Duration::from_secs(30), p.write(&clip)).await??;
-                    state.send_modify(|s| s.record(Activity::Sent, clip));
+                    state.send_modify(|s| s.record(Activity::Sent));
                 }
                 continue
             }
@@ -366,7 +299,7 @@ async fn session(
                 && !state.borrow().paused
             {
                 desktop.publish(&clip)?;
-                state.send_modify(|s| s.record(Activity::Received, clip));
+                state.send_modify(|s| s.record(Activity::Received));
             }
         }
         // Latency only appears on demand. Avoid redrawing the tray on idle polls.

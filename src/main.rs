@@ -4,7 +4,6 @@ mod clip;
 mod ddi;
 mod desktop;
 mod discovery;
-mod history;
 mod phone;
 mod proximity;
 mod receiver;
@@ -53,20 +52,6 @@ enum Action {
     },
     Pause,
     Resume,
-    /// List or search the local, in-memory history.
-    History {
-        search: Option<String>,
-    },
-    Restore {
-        id: u64,
-    },
-    Pin {
-        id: u64,
-    },
-    Delete {
-        id: u64,
-    },
-    Clear,
     /// Enable with a connected Bluetooth address, disable with "off".
     Proximity {
         device: String,
@@ -131,18 +116,13 @@ async fn main() -> Result<()> {
                 && std::env::var_os("NO_COLOR").is_none()
                 && std::env::var("TERM").is_ok_and(|v| v != "dumb") =>
         {
-            "status color".into()
+            "status color"
         }
-        Status => "status".into(),
-        Pause => "pause".into(),
-        Resume => "resume".into(),
-        Clear => "clear".into(),
-        History { search } => format!("history {}", search.unwrap_or_default()),
-        Restore { id } => format!("restore {id}"),
-        Pin { id } => format!("pin {id}"),
-        Delete { id } => format!("delete {id}"),
+        Status => "status",
+        Pause => "pause",
+        Resume => "resume",
         Proximity { device } => return proximity::set((device != "off").then_some(device)).await,
     };
-    println!("{}", service::request(&action).await?);
+    println!("{}", service::request(action).await?);
     Ok(())
 }
