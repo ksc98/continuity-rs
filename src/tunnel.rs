@@ -49,9 +49,56 @@ async fn usb_device(want: Option<&str>) -> Result<UsbmuxdDevice> {
     let mut devices = mux.get_devices().await?.into_iter().filter(|d| {
         matches!(d.connection_type, Connection::Usb) && want.is_none_or(|id| id == d.udid)
     });
-    let dev = devices.next().context("attach a trusted iPhone by USB")?;
+    let dev = devices.next().context("attach an unlocked iPhone by USB")?;
     anyhow::ensure!(devices.next().is_none(), "attach just one phone to pair");
     Ok(dev)
+}
+
+/// Establish USB trust without requiring external pairing utilities.
+pub async fn developer_mode() -> Result<String> {
+    use idevice::{
+        IdeviceError, amfi::AmfiClient, lockdown::LockdownClient,
+        mobile_image_mounter::ImageMounter,
+    };
+    let dev = usb_device(None).await?;
+    let provider = dev.to_provider(Default::default(), HOST);
+    let mut mux = UsbmuxdConnection::default().await?;
+    let mut lockdown = LockdownClient::connect(&provider).await?;
+    let trusted = match mux.get_pair_record(&dev.udid).await {
+        Ok(record) => match lockdown.start_session(&record).await {
+            Ok(_) => true,
+            Err(IdeviceError::InvalidHostID) => false,
+            Err(e) => return Err(e).context("unlock the phone to verify USB trust"),
+        },
+        Err(IdeviceError::UnexpectedResponse(_)) => false,
+        Err(e) => return Err(e.into()),
+    };
+    if !trusted {
+        eprintln!("Unlock your iPhone and tap Trust to continue.");
+        let host_id = uuid::Uuid::new_v4().to_string().to_uppercase();
+        let mut record = lockdown
+            .pair(host_id, mux.get_buid().await?, Some(HOST))
+            .await
+            .context("confirm Trust on the phone")?;
+        lockdown.start_session(&record).await?;
+        record.udid = Some(dev.udid.clone());
+        mux.save_pair_record(&dev.udid, record.serialize()?).await?;
+    }
+    drop(lockdown);
+    let mut image = ImageMounter::connect(&provider)
+        .await
+        .context("unlock the iPhone to check Developer Mode")?;
+    if !image.query_developer_mode_status().await? {
+        AmfiClient::connect(&provider)
+            .await?
+            .reveal_developer_mode_option_in_ui()
+            .await
+            .context("could not reveal Developer Mode")?;
+        anyhow::bail!(
+            "On the iPhone, turn on Settings → Privacy & Security → Developer Mode, confirm the restart and enable it after unlocking. Then run continuity pair again."
+        );
+    }
+    Ok(dev.udid)
 }
 
 pub async fn pair() -> Result<()> {
@@ -60,7 +107,8 @@ pub async fn pair() -> Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(home())?;
-    let mut t = Tunnel::usb(None).await?;
+    let id = developer_mode().await?;
+    let mut t = Tunnel::usb(Some(&id)).await?;
     let mut conn = t
         .xpc("com.apple.internal.dt.coredevice.untrusted.tunnelservice")
         .await?;

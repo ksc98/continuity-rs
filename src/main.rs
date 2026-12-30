@@ -22,7 +22,9 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
-    /// Establish a pairing over a trusted USB connection.
+    /// Check USB trust and reveal the Developer Mode switch in Settings.
+    DeveloperMode,
+    /// Establish USB trust, check Developer Mode and pair for LAN sync.
     Pair,
     /// Run the clipboard and tray in the foreground.
     Run {
@@ -107,6 +109,11 @@ fn enable() -> Result<()> {
 async fn main() -> Result<()> {
     use Action::*;
     let action = match Cli::parse().command {
+        DeveloperMode => {
+            tunnel::developer_mode().await?;
+            println!("USB trusted · Developer Mode enabled");
+            return Ok(());
+        }
         Pair => {
             tunnel::pair().await?;
             println!("Paired. Run continuity enable.");

@@ -4,11 +4,11 @@ An experimental Linux user service for sharing the clipboard with one trusted iP
 
 ## Setup
 
-Use a recent stable Rust toolchain, systemd, usbmuxd, libimobiledevice, pkg-config, libheif development headers and a working Wayland data-control or X11 desktop. A StatusNotifier host shows the optional tray menu.
+Use a recent stable Rust toolchain, systemd, usbmuxd, pkg-config, libheif development headers and a working Wayland data-control or X11 desktop. A StatusNotifier host shows the optional tray menu.
 
-1. Enable Developer Mode on the iPhone. Attach it with a cable, unlock and trust this computer. Run `idevicepair pair` if USB trust is missing.
-2. Install from this checkout with `cargo install --locked --path .`.
-3. Run `continuity pair` with one phone attached. Confirm pairing on the phone.
+1. Install from this checkout with `make install` and put `~/.local/bin` on your PATH.
+2. Attach one unlocked iPhone by USB and run `continuity pair`. Confirm Trust on the phone when prompted.
+3. If Developer Mode is off, Continuity requests the hidden switch in Settings → Privacy & Security → Developer Mode. Turn it on, confirm the restart, unlock and confirm again. Rerun `continuity pair` and approve pairing. Use `continuity developer-mode` to check USB trust and reveal the switch separately.
 4. If the developer image is missing, provide your own Xcode iOS_DDI directory under `$XDG_DATA_HOME/continuity/ddi/iOS_DDI` (default `~/.local/share/continuity/ddi/iOS_DDI`). Include Restore and its BuildManifest. Installation can require Apple personalization and network access after a reboot.
 5. Run `continuity enable` and check `continuity status`. The service first tries the paired phone via LAN discovery (Ethernet or Wi-Fi) and falls back to USB. Use `continuity run --usb` in the foreground to force USB while the service is stopped.
 
