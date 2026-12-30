@@ -27,6 +27,10 @@ pub enum Activity {
 pub struct State {
     pub link: Option<Connection>,
     pub paused: bool,
+    pub listening: bool,
+    pub shutting_down: bool,
+    pub radio: Option<String>,
+    pub allowed: Vec<(String, String)>,
     pub history: History,
     pub activity: Option<(Activity, Instant)>,
     pub cancel: Option<String>,
@@ -83,6 +87,14 @@ impl State {
             "\n    Clipboard    {tone}{sync}{reset}\n    {blue}↑{reset} Sent       {blue}{}{reset}\n    {green}↓{reset} Received   {green}{}{reset}",
             self.sent, self.received
         ));
+        if self.listening {
+            let status = if self.radio.is_some() {
+                "Listening"
+            } else {
+                "Starting…"
+            };
+            out.push_str(&format!("\n    AirDrop      {cyan}{status}{reset}"));
+        }
         out
     }
     fn record(&mut self, direction: Activity, clip: Clip) {
@@ -127,6 +139,21 @@ fn action(
 ) -> Result<String> {
     let (verb, arg) = cmd.split_once(' ').unwrap_or((cmd, ""));
     match verb {
+        "airdrop-link" => return Ok(state.borrow().radio.clone().unwrap_or_default()),
+        "airdrop-toggle" => {
+            let enable = !state.borrow().listening;
+            let path = crate::transfer::preference();
+            if enable {
+                std::fs::write(path, "on")?;
+            } else if path.exists() {
+                std::fs::remove_file(path)?;
+            }
+            state.send_modify(|s| s.listening = enable);
+        }
+        "airdrop-forget" => {
+            crate::allowlist::forget(arg)?;
+            state.send_modify(|s| s.allowed = crate::allowlist::entries());
+        }
         "transfer" => {
             if state.borrow().cancel.as_deref() == Some(arg) {
                 return Ok("stop".into());
@@ -218,7 +245,20 @@ pub async fn run(usb: bool) -> Result<()> {
     }
     let listener = UnixListener::bind(&path)?;
     let (desktop, mut changes) = Desktop::start()?;
-    let (state, rx) = watch::channel(State::default());
+    let (state, rx) = watch::channel(State {
+        listening: crate::transfer::preference().is_file(),
+        allowed: crate::allowlist::entries(),
+        ..Default::default()
+    });
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let monitor = tokio::spawn(crate::transfer::monitor(state.clone()));
+    let shutdown = async {
+        tokio::select! {
+            _=term.recv()=>{},
+            _=tokio::signal::ctrl_c()=>{},
+        }
+    };
+    tokio::pin!(shutdown);
     let (restore, mut restores) = watch::channel(None);
     let (outgoing, events) = watch::channel(None);
     tokio::spawn(crate::tray::run(rx));
@@ -228,6 +268,12 @@ pub async fn run(usb: bool) -> Result<()> {
     loop {
         let next = tokio::select! {
             _ = &mut worker => bail!("sync stopped"),
+            _ = &mut shutdown=>{
+                // Leave the persisted preference intact across service restarts.
+                state.send_modify(|s|{s.listening=false;s.shutting_down=true;});
+                timeout(Duration::from_secs(15),monitor).await??;
+                return Ok(());
+            }
             changed = changes.changed() => {
                 changed.context("desktop watcher stopped")?;
                 changes.borrow_and_update().clone()

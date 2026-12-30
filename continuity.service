@@ -6,6 +6,7 @@ PartOf=graphical-session.target
 [Service]
 ExecStart="@BIN@" run
 Restart=on-failure
+KillMode=mixed
 RestartSec=4
 UMask=0077
 LimitCORE=0

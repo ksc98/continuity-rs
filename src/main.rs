@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod allowlist;
 mod clip;
 mod ddi;
 mod desktop;
@@ -6,6 +7,7 @@ mod discovery;
 mod history;
 mod phone;
 mod proximity;
+mod receiver;
 mod service;
 mod speed;
 mod transfer;

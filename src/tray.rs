@@ -1,7 +1,7 @@
 use crate::service::{self, Activity, State};
 use ksni::{
     Icon, MenuItem, TrayMethods,
-    menu::{StandardItem, SubMenu},
+    menu::{CheckmarkItem, StandardItem, SubMenu},
 };
 use tokio::{
     sync::watch,
@@ -76,23 +76,75 @@ impl ksni::Tray for Tray {
             }
             .into(),
         ];
-        if matches!(self.0.activity, Some((Activity::Transfer, _))) {
+        let busy =
+            self.0.transfer.is_some() && matches!(self.0.activity, Some((Activity::Transfer, _)));
+        menu.push(
+            CheckmarkItem {
+                label: "Always receive AirDrop".into(),
+                checked: self.0.listening,
+                enabled: self.0.listening || !busy,
+                activate: Box::new(|_| service::send("airdrop-toggle".into())),
+                ..Default::default()
+            }
+            .into(),
+        );
+        if self.0.listening {
+            menu.push(
+                StandardItem {
+                    label: if self.0.radio.is_some() {
+                        "AirDrop listening"
+                    } else {
+                        "Starting AirDrop…"
+                    }
+                    .into(),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        let allowed = self
+            .0
+            .allowed
+            .iter()
+            .map(|(id, name)| {
+                item(
+                    &format!("Forget {name} · {}", &id[..10]),
+                    format!("airdrop-forget {id}"),
+                )
+            })
+            .collect();
+        menu.push(
+            SubMenu {
+                label: format!("AirDrop allowlist ({})", self.0.allowed.len()),
+                enabled: !self.0.allowed.is_empty(),
+                submenu: allowed,
+                ..Default::default()
+            }
+            .into(),
+        );
+        if busy {
             menu.push(item("Stop AirDrop", "cancel".into()));
         } else {
-            menu.extend([
+            menu.push(
                 StandardItem {
                     label: "Send with AirDrop…".into(),
+                    enabled: !self.0.listening || self.0.radio.is_some(),
                     activate: Box::new(|_| crate::transfer::launch(true)),
                     ..Default::default()
                 }
                 .into(),
-                StandardItem {
-                    label: "Receive with AirDrop…".into(),
-                    activate: Box::new(|_| crate::transfer::launch(false)),
-                    ..Default::default()
-                }
-                .into(),
-            ]);
+            );
+            if !self.0.listening {
+                menu.push(
+                    StandardItem {
+                        label: "Receive with AirDrop…".into(),
+                        activate: Box::new(|_| crate::transfer::launch(false)),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
         }
         menu
     }
@@ -218,4 +270,26 @@ fn pause_is_visible_even_when_disconnected() {
     assert_ne!(paused.data, disconnected.data);
     state.link = Some(Default::default());
     assert_eq!(icon(&state, 0).data, paused.data);
+}
+
+#[test]
+fn always_receive_is_independent_of_clipboard_pause() {
+    use ksni::Tray as _;
+    for listening in [false, true] {
+        let tray = Tray(
+            State {
+                paused: true,
+                listening,
+                ..Default::default()
+            },
+            0,
+        );
+        let menu = tray.menu();
+        assert!(menu.iter().any(|m|matches!(m,MenuItem::Checkmark(c) if c.label=="Always receive AirDrop" && c.enabled && c.checked==listening)));
+        assert_eq!(
+            menu.iter()
+                .any(|m| matches!(m,MenuItem::Standard(s) if s.label=="Receive with AirDrop…")),
+            !listening
+        );
+    }
 }

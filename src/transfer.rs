@@ -1,10 +1,11 @@
 //! File transfer runs as the desktop user. The radio helper sees no file paths
 //! or transfer requests and lives only as long as its stdin pipe.
+use crate::receiver::{Options, Receiver, ReceiverEvent};
+use crate::service::Shared;
 use anyhow::{Context, Result, bail, ensure};
 use owly_airdrop::{
     driver::{
         mdns::Mdns,
-        receiver::{Options, Receiver, ReceiverEvent},
         sender::{Event, Payload, Sender},
         tls::Identity,
     },
@@ -72,7 +73,7 @@ fn safe(s: &str) -> String {
         .take(100)
         .collect()
 }
-async fn confirm(question: &str) -> bool {
+pub(crate) async fn confirm(question: &str) -> bool {
     if std::io::stdin().is_terminal() {
         eprintln!("{question} [y/N]");
         // A blocking Tokio stdin read would keep the runtime alive on Ctrl-C.
@@ -141,57 +142,157 @@ pub async fn run(mut command: Command) -> Result<()> {
             ensure!(m.is_file(), "only regular files are supported");
         }
     }
-    // Keep one listing per login and prevent concurrent radio leases.
+    if matches!(command, Command::Send { .. })
+        && let Ok(Ok(line)) = timeout(
+            Duration::from_millis(400),
+            crate::service::request("airdrop-link"),
+        )
+        .await
+        && !line.is_empty()
+    {
+        return interactive(command, &parse_link(&line)?, "").await;
+    }
+    radio_session(Session::Once(command)).await
+}
+
+fn parse_link(line: &str) -> Result<Link> {
+    let (index, addr) = line.split_once(' ').context("invalid radio response")?;
+    Ok(Link {
+        index: index.parse()?,
+        addr: addr.parse()?,
+    })
+}
+
+async fn interactive(command: Command, link: &Link, identity: &str) -> Result<()> {
+    let mut ticker = tokio::time::interval(Duration::from_millis(700));
+    let session_id = id();
+    let transfer = async {
+        match command {
+            Command::Send { paths } => send(link, paths).await,
+            Command::Receive {
+                directory,
+                auto_accept,
+            } => receive(link, directory, auto_accept, identity, None).await,
+            Command::Doctor => unreachable!(),
+        }
+    };
+    tokio::pin!(transfer);
+    loop {
+        tokio::select! {
+            result = &mut transfer => return result,
+            _ = ticker.tick() => {
+                let msg=format!("transfer {session_id}");
+                if let Ok(Ok(response))=timeout(Duration::from_millis(200),crate::service::request(&msg)).await
+                    && response=="stop"{return Ok(())}
+            }
+        }
+    }
+}
+
+pub fn preference() -> PathBuf {
+    crate::tunnel::home().join("airdrop-listen")
+}
+
+pub async fn monitor(state: Shared) {
+    let mut changes = state.subscribe();
+    loop {
+        if changes
+            .wait_for(|s| s.listening || s.shutting_down)
+            .await
+            .is_err()
+            || state.borrow().shutting_down
+        {
+            return;
+        }
+        let mut failures = 0;
+        loop {
+            let result = radio_session(Session::Listen(&state)).await;
+            if state.borrow().radio.is_some() {
+                failures = 0;
+            } else {
+                failures += 1;
+            }
+            state.send_modify(|s| s.radio = None);
+            if !state.borrow().listening {
+                break;
+            }
+            if let Err(e) = result {
+                eprintln!("AirDrop receiver: {e:#}");
+            }
+            if failures == 2 {
+                let _ = Process::new("notify-send")
+                    .args(["Continuity", "AirDrop unavailable. Check Wi-Fi and radio authorization. Retrying while enabled."])
+                    .status().await;
+            }
+            if timeout(
+                Duration::from_secs(if failures < 2 { 5 } else { 60 }),
+                changes.wait_for(|s| !s.listening),
+            )
+            .await
+            .is_ok()
+            {
+                break;
+            }
+        }
+    }
+}
+
+enum Session<'a> {
+    Once(Command),
+    Listen(&'a Shared),
+}
+
+async fn radio_session(session: Session<'_>) -> Result<()> {
+    let state = match session {
+        Session::Listen(s) => Some(s),
+        Session::Once(_) => None,
+    };
     let runtime =
         PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").context("missing XDG_RUNTIME_DIR")?);
     let (_lock, identity) = radio_identity(&runtime)?;
-    let receiving = matches!(command, Command::Receive { .. });
-    let mut child = Process::new(if std::io::stdin().is_terminal() {
-        "sudo"
+    let receiving = !matches!(session, Session::Once(Command::Send { .. }));
+    let mode = if state.is_some() { "listen" } else { "lease" };
+    let mut launcher = if state.is_some()
+        && Process::new("sudo")
+            .args(["-n", "/usr/bin/true"])
+            .status()
+            .await
+            .is_ok_and(|s| s.success())
+    {
+        let mut cmd = Process::new("sudo");
+        cmd.arg("-n");
+        cmd
+    } else if std::io::stdin().is_terminal() {
+        Process::new("sudo")
     } else {
-        "pkexec"
-    })
-    .args([HELPER, "lease"])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .spawn()?;
+        Process::new("pkexec")
+    };
+    let mut child = launcher
+        .args([HELPER, mode])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
     let lease = child.stdin.take().context("missing lease pipe")?;
     let mut lines = BufReader::new(child.stdout.take().context("no radio pipe")?).lines();
     let transfer = async {
         let first = lines.next_line().await?.context("radio setup failed")?;
-        let (index, addr) = first.split_once(' ').context("invalid radio response")?;
-        let link = Link {
-            index: index.parse()?,
-            addr: addr.parse()?,
-        };
-        let mut ticker = tokio::time::interval(Duration::from_millis(700));
-        let session_id = id();
-        let transfer = async {
-            match command {
-                Command::Send { paths } => send(&link, paths).await,
-                Command::Receive {
-                    directory,
-                    auto_accept,
-                } => receive(&link, directory, auto_accept, &identity).await,
-                Command::Doctor => unreachable!(),
-            }
-        };
-        tokio::pin!(transfer);
-        loop {
-            tokio::select! {
-                result = &mut transfer => return result,
-                _ = ticker.tick() => {
-                    let msg=format!("transfer {session_id}");
-                    if let Ok(Ok(response))=timeout(Duration::from_millis(200),crate::service::request(&msg)).await
-                        && response=="stop"{return Ok(())}
-                }
-            }
+        let link = parse_link(&first)?;
+        match session {
+            Session::Listen(s) => receive(&link, None, false, &identity, Some(s)).await,
+            Session::Once(cmd) => interactive(cmd, &link, &identity).await,
+        }
+    };
+    let stop = async {
+        if let Some(s) = state {
+            let _ = s.subscribe().wait_for(|s| !s.listening).await;
+        } else {
+            let _ = tokio::signal::ctrl_c().await;
         }
     };
     let result = tokio::select! {
-        result = transfer => result,
-        _ = tokio::signal::ctrl_c() => Ok(()),
-        status = child.wait() => Err(anyhow::anyhow!("radio exited early: {:?}",status?)),
+        result=transfer=>result,
+        _=stop=>Ok(()),
+        status=child.wait()=>Err(anyhow::anyhow!("radio exited early: {:?}",status?)),
     };
     // Dropping the registration schedules the mDNS goodbye on another task.
     // Keep the radio alive through the withdrawal burst.
@@ -200,6 +301,12 @@ pub async fn run(mut command: Command) -> Result<()> {
     }
     drop(lease);
     let status = child.wait().await?;
+    if matches!(status.code(), Some(126 | 127))
+        && let Some(s) = state
+    {
+        s.send_modify(|s| s.listening = false);
+        let _ = std::fs::remove_file(preference());
+    }
     ensure!(status.success(), "radio helper stopped with an error");
     result
 }
@@ -415,6 +522,7 @@ async fn receive(
     dir: Option<PathBuf>,
     auto_accept: bool,
     identity: &str,
+    state: Option<&Shared>,
 ) -> Result<()> {
     let dir = match dir {
         Some(d) => d,
@@ -432,11 +540,33 @@ async fn receive(
         flags: RECEIVER_FLAGS,
     };
     let _server = AbortOnDropHandle::new(tokio::spawn(rx.run()));
-    let _advert = crate::discovery::advertise(link.index, service)?;
+    let mut advert = crate::discovery::advertise(link.index, service)?;
     eprintln!("Select {} in the AirDrop share sheet.", computer_name());
     if auto_accept {
         eprintln!("Auto-accepting one offer from any nearby sender.");
     }
+    if let Some(state) = state {
+        state.send_modify(|s| s.radio = Some(format!("{} {}", link.index, link.addr)));
+    }
+    loop {
+        let result = tokio::select! {
+            r=receive_one(&mut events,&dir,auto_accept,state)=>r,
+            _=advert.closed()=>bail!("AirDrop discovery stopped"),
+        };
+        if state.is_none() || events.is_closed() {
+            return result;
+        }
+        if let Err(e) = result {
+            eprintln!("AirDrop: {e}");
+        }
+    }
+}
+async fn receive_one(
+    events: &mut tokio::sync::mpsc::Receiver<ReceiverEvent>,
+    dir: &std::path::Path,
+    auto_accept: bool,
+    state: Option<&Shared>,
+) -> Result<()> {
     let mut accepted = None;
     while let Some(event) = events.recv().await {
         match event {
@@ -477,23 +607,43 @@ async fn receive(
                     "Accept {count} item(s) from {} (unverified)?\n{preview}",
                     safe(&req.ask.sender_computer_name)
                 );
-                if auto_accept || confirm(&question).await {
+                if auto_accept
+                    || timeout(
+                        Duration::from_secs(38),
+                        crate::allowlist::approve(
+                            &question,
+                            &safe(&req.ask.sender_computer_name),
+                            req.fingerprint.as_deref(),
+                        ),
+                    )
+                    .await
+                    .unwrap_or(false)
+                {
+                    if let Some(state) = state {
+                        state.send_modify(|s| {
+                            s.allowed = crate::allowlist::entries();
+                            s.activity = Some((
+                                crate::service::Activity::Transfer,
+                                std::time::Instant::now(),
+                            ));
+                        });
+                    }
                     accepted = Some(req.id);
                     req.accept()
                 } else {
                     req.decline()
                 }
             }
-            ReceiverEvent::Discovered { .. } => eprintln!("AirDrop discovery received"),
+            ReceiverEvent::Discovered => eprintln!("AirDrop discovery received"),
             ReceiverEvent::Urls { id, urls } if Some(id) == accepted => {
-                return deliver_items(&dir, &urls).await;
+                return deliver_items(dir, &urls).await;
             }
             ReceiverEvent::Received { id, paths } if Some(id) == accepted => {
                 println!("Received {} files", paths.len());
                 return Ok(());
             }
-            ReceiverEvent::Failed { id, .. } if Some(id) == accepted => {
-                bail!("file transfer failed")
+            ReceiverEvent::Failed { id, reason } if Some(id) == accepted => {
+                bail!("file transfer failed: {reason}")
             }
             ReceiverEvent::Withdrawn { id } if Some(id) == accepted => {
                 bail!("sender withdrew the request")
@@ -551,12 +701,17 @@ mod tests {
         let remote = s.discover(addr).await?.context("discovery failed")?;
         assert_eq!(remote.computer_name, computer_name());
         let urls = vec!["https://example.org/".to_string()];
+        let cert = Identity::generate()?;
+        let expected = crate::allowlist::fingerprint(cert.cert.as_ref());
+        let certified =
+            Sender::with_client_identity(sender::Config::new("Test", id()), Some(&cert))?;
         let payload = Payload::Urls(urls.clone());
         let accept_urls = async {
             let mut accepted = None;
             while let Some(event) = events.recv().await {
                 match event {
                     ReceiverEvent::Request(req) => {
+                        assert_eq!(req.fingerprint.as_ref(), Some(&expected));
                         accepted = Some(req.id);
                         req.accept();
                     }
@@ -571,7 +726,10 @@ mod tests {
             panic!("missing URL event");
         };
         let (outcome, ()) = timeout(Duration::from_secs(10), async {
-            tokio::join!(s.send(addr, &payload, RECEIVER_FLAGS, None), accept_urls)
+            tokio::join!(
+                certified.send(addr, &payload, RECEIVER_FLAGS, None),
+                accept_urls
+            )
         })
         .await?;
         assert_eq!(outcome?, Outcome::Delivered);
@@ -581,6 +739,7 @@ mod tests {
             let control = async {
                 while let Some(ev) = events.recv().await {
                     if let ReceiverEvent::Request(req) = ev {
+                        assert!(req.fingerprint.is_none());
                         if accept {
                             req.accept()
                         } else {
@@ -605,4 +764,46 @@ mod tests {
         }
         Ok(())
     }
+}
+
+// Uses a private data directory so the test cannot enroll a real device.
+#[cfg(test)]
+#[tokio::test]
+async fn repeated_approved_transfers() {
+    let dst = tempfile::tempdir().unwrap();
+    let (rx, mut events) = bind(
+        SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
+        dst.path().into(),
+    )
+    .await
+    .unwrap();
+    let addr = rx.local_addr().unwrap();
+    let _server = AbortOnDropHandle::new(tokio::spawn(rx.run()));
+    let client = Identity::generate().unwrap();
+    let pin = crate::allowlist::fingerprint(client.cert.as_ref());
+    crate::allowlist::remember(&pin, "Sender").unwrap();
+    assert!(crate::allowlist::allowed(&pin));
+    let other = Identity::generate().unwrap();
+    assert!(!crate::allowlist::allowed(&crate::allowlist::fingerprint(
+        other.cert.as_ref()
+    )));
+    let sender =
+        Sender::with_client_identity(sender::Config::new("Sender", id()), Some(&client)).unwrap();
+    let payload = Payload::Urls(vec!["test string".into()]);
+    for _ in 0..2 {
+        let (sent, received) = timeout(Duration::from_secs(4), async {
+            tokio::join!(
+                sender.send(addr, &payload, RECEIVER_FLAGS, None),
+                receive_one(&mut events, dst.path(), false, None)
+            )
+        })
+        .await
+        .unwrap();
+        received.unwrap();
+        assert_eq!(sent.unwrap(), Outcome::Delivered);
+    }
+    assert_eq!(dst.path().read_dir().unwrap().count(), 2);
+    crate::allowlist::forget(&pin).unwrap();
+    assert!(crate::allowlist::entries().is_empty());
+    assert!(!crate::allowlist::allowed(&pin));
 }

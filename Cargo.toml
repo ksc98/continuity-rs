@@ -34,6 +34,9 @@ owly-airdrop = { version = "0.1.0", features = ["mdns"] }
 uuid = { version = "1", features = ["v4"] }
 url = "2"
 socket2 = {version="0.6",features=["all"]}
+sha2 = "0.10"
+tracing = "0.1"
+tokio-rustls = { version = "0.26", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

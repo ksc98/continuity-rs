@@ -69,10 +69,11 @@ async fn main() -> Result<()> {
         ensure!(report.missing.is_empty(), "radio unavailable");
         return Ok(());
     }
-    ensure!(
-        std::env::args().nth(1).as_deref() == Some("lease"),
-        "usage: continuity-radio doctor | lease"
-    );
+    let persistent = match std::env::args().nth(1).as_deref() {
+        Some("listen") => true,
+        Some("lease") => false,
+        _ => anyhow::bail!("usage: continuity-radio doctor | lease | listen"),
+    };
     radio.recover().await?;
     let report = radio.probe();
     if let Some(reason) = report.missing.first() {
@@ -105,7 +106,7 @@ async fn main() -> Result<()> {
             _ = term.recv() => {},
             _ = interrupt.recv() => {},
             _ = link.state.changed() => anyhow::bail!("wireless link lost"),
-            _ = sleep(Duration::from_secs(600)) => anyhow::bail!("radio lease expired"),
+            _ = sleep(Duration::from_secs(600)), if !persistent => anyhow::bail!("radio lease expired"),
         }
         Ok(())
     }
