@@ -49,11 +49,13 @@ impl State {
         )
     }
     fn report(&self, color: bool) -> String {
-        let (title, reset) = if color {
-            ("\x1b[1;36m", "\x1b[0m")
-        } else {
-            ("", "")
-        };
+        let ansi = |style: &'static str| if color { style } else { "" };
+        let reset = ansi("\x1b[0m");
+        let cyan = ansi("\x1b[1;36m");
+        let blue = ansi("\x1b[1;34m");
+        let green = ansi("\x1b[1;32m");
+        let amber = ansi("\x1b[1;33m");
+        let violet = ansi("\x1b[1;35m");
         let mut out = if let Some(c) = &self.link {
             let detail = if c.detail.is_empty() {
                 String::new()
@@ -61,24 +63,24 @@ impl State {
                 format!("\n    {}", c.detail)
             };
             let latency = c.response.map_or_else(String::new, |r| {
-                format!(" · {:.1} ms", r.as_secs_f64() * 1000.)
+                format!(" · {cyan}{:.1} ms{reset}", r.as_secs_f64() * 1000.)
             });
             format!(
-                "  {title}● {}{reset}{detail}\n\n    Connection   {}{latency}",
+                "  {cyan}● {}{reset}{detail}\n\n    Connection   {violet}{}{reset}{latency}",
                 c.name, c.transport
             )
         } else {
-            format!("  {title}○ Disconnected{reset}\n")
+            format!("  {amber}○ Disconnected{reset}\n")
         };
-        let sync = if self.paused {
-            "Paused"
+        let (tone, sync) = if self.paused {
+            (amber, "Paused")
         } else if self.link.is_some() {
-            "On"
+            (green, "On")
         } else {
-            "Waiting"
+            (amber, "Waiting")
         };
         out.push_str(&format!(
-            "\n    Clipboard    {sync}\n    ↑ Sent       {}\n    ↓ Received   {}",
+            "\n    Clipboard    {tone}{sync}{reset}\n    {blue}↑{reset} Sent       {blue}{}{reset}\n    {green}↓{reset} Received   {green}{}{reset}",
             self.sent, self.received
         ));
         out
@@ -324,6 +326,8 @@ fn status_report() {
     assert!(s.report(false).contains("LAN · 6.0 ms"));
     assert!(!s.report(false).contains('\x1b'));
     s.paused = true;
-    assert!(s.report(true).contains("Paused"));
+    assert!(s.report(true).contains("\x1b[1;33mPaused"));
+    assert!(s.report(true).contains("\x1b[1;34m↑"));
+    assert!(s.report(true).contains("\x1b[1;32m↓"));
     assert!(s.report(true).contains('\x1b'));
 }
