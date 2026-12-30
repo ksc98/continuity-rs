@@ -2,6 +2,7 @@
 mod clip;
 mod ddi;
 mod desktop;
+mod discovery;
 mod history;
 mod phone;
 mod proximity;

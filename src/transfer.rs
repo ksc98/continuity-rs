@@ -194,7 +194,7 @@ pub async fn run(mut command: Command) -> Result<()> {
         status = child.wait() => Err(anyhow::anyhow!("radio exited early: {:?}",status?)),
     };
     // Dropping the registration schedules the mDNS goodbye on another task.
-    // Keep the radio alive for two AWDL channel sequences so it can go out.
+    // Keep the radio alive through the withdrawal burst.
     if receiving {
         tokio::time::sleep(Duration::from_millis(550)).await;
     }
@@ -432,7 +432,7 @@ async fn receive(
         flags: RECEIVER_FLAGS,
     };
     let _server = AbortOnDropHandle::new(tokio::spawn(rx.run()));
-    let _advert = link.mdns().register(service).await?;
+    let _advert = crate::discovery::advertise(link.index, service)?;
     eprintln!("Select {} in the AirDrop share sheet.", computer_name());
     if auto_accept {
         eprintln!("Auto-accepting one offer from any nearby sender.");
