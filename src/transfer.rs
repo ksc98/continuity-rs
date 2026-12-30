@@ -141,6 +141,11 @@ pub async fn run(mut command: Command) -> Result<()> {
             ensure!(m.is_file(), "only regular files are supported");
         }
     }
+    // Keep one listing per login and prevent concurrent radio leases.
+    let runtime =
+        PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").context("missing XDG_RUNTIME_DIR")?);
+    let (_lock, identity) = radio_identity(&runtime)?;
+    let receiving = matches!(command, Command::Receive { .. });
     let mut child = Process::new(if std::io::stdin().is_terminal() {
         "sudo"
     } else {
@@ -167,7 +172,7 @@ pub async fn run(mut command: Command) -> Result<()> {
                 Command::Receive {
                     directory,
                     auto_accept,
-                } => receive(&link, directory, auto_accept).await,
+                } => receive(&link, directory, auto_accept, &identity).await,
                 Command::Doctor => unreachable!(),
             }
         };
@@ -188,6 +193,11 @@ pub async fn run(mut command: Command) -> Result<()> {
         _ = tokio::signal::ctrl_c() => Ok(()),
         status = child.wait() => Err(anyhow::anyhow!("radio exited early: {:?}",status?)),
     };
+    // Dropping the registration schedules the mDNS goodbye on another task.
+    // Keep the radio alive for two AWDL channel sequences so it can go out.
+    if receiving {
+        tokio::time::sleep(Duration::from_millis(550)).await;
+    }
     drop(lease);
     let status = child.wait().await?;
     ensure!(status.success(), "radio helper stopped with an error");
@@ -195,6 +205,29 @@ pub async fn run(mut command: Command) -> Result<()> {
 }
 fn id() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..12].to_owned()
+}
+fn radio_identity(runtime: &std::path::Path) -> Result<(std::fs::File, String)> {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(runtime.join("continuity-airdrop.id"))?;
+    file.try_lock().context("AirDrop already running")?;
+    let mut identity = String::new();
+    file.read_to_string(&mut identity)?;
+    if identity.is_empty() {
+        identity = id();
+        file.write_all(identity.as_bytes())?;
+    }
+    ensure!(
+        identity.len() == 12 && identity.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid AirDrop identity"
+    );
+    Ok((file, identity))
 }
 fn computer_name() -> String {
     let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
@@ -377,7 +410,12 @@ async fn deliver_items(dir: &std::path::Path, items: &[String]) -> Result<()> {
     save_items(dir, &links).await
 }
 
-async fn receive(link: &Link, dir: Option<PathBuf>, auto_accept: bool) -> Result<()> {
+async fn receive(
+    link: &Link,
+    dir: Option<PathBuf>,
+    auto_accept: bool,
+    identity: &str,
+) -> Result<()> {
     let dir = match dir {
         Some(d) => d,
         None => PathBuf::from(std::env::var_os("HOME").context("missing HOME")?)
@@ -387,8 +425,8 @@ async fn receive(link: &Link, dir: Option<PathBuf>, auto_accept: bool) -> Result
     let (rx, mut events) =
         bind(SocketAddrV6::new(link.addr, 0, 0, link.index), dir.clone()).await?;
     let service = Service {
-        instance: id(),
-        host: id(),
+        instance: identity.to_owned(),
+        host: identity.to_owned(),
         port: rx.local_addr()?.port(),
         addr: link.addr,
         flags: RECEIVER_FLAGS,
@@ -469,6 +507,15 @@ async fn receive(link: &Link, dir: Option<PathBuf>, auto_accept: bool) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn one_radio_identity_per_login() -> Result<()> {
+        let runtime = tempfile::tempdir()?;
+        let (lease, first) = radio_identity(runtime.path())?;
+        assert!(radio_identity(runtime.path()).is_err());
+        drop(lease);
+        assert_eq!(radio_identity(runtime.path())?.1, first);
+        Ok(())
+    }
     #[tokio::test]
     async fn preserves_non_web_shares() -> Result<()> {
         let dir = tempfile::tempdir()?;
