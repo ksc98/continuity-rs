@@ -220,10 +220,10 @@ fn icon(s: &State, ms: u64) -> Icon {
     let t = (RIPPLE_MS.saturating_sub(ms) as f32 / 175.).min(1.);
     let strength = t * t * (3. - 2. * t);
     for y in 0..32 {
-        let idle = if listening {
+        let idle = if s.paused {
+            [255, 255, 145, 32]
+        } else if listening {
             [255, 90 - y as u8, 204 - 3 * y as u8, 255]
-        } else if s.paused {
-            [255, 255, 185, 60]
         } else if s.link.is_none() {
             [180, 175, 190, 210]
         } else {
@@ -235,13 +235,14 @@ fn icon(s: &State, ms: u64) -> Icon {
             let pointer = dy > 3. && dx < dy * 0.68;
             let mut pulse = 0.;
             let [alpha, r, g, b] = if pointer && s.paused {
-                [255, 255, 185, 60]
+                idle
             } else if let Some((direction, bands)) = motion {
                 let r2 = dx * dx + dy * dy;
                 let band = [4. * 4., 7.7 * 7.7, 11.8 * 11.8].partition_point(|&edge| r2 > edge);
                 pulse = if pointer { 0.45 } else { bands[band] };
                 let alpha = (90. + 165. * pulse) as u8;
                 let crest = match direction {
+                    _ if s.paused => [alpha, idle[1], idle[2], idle[3]],
                     Activity::Sent => [
                         alpha,
                         (48. + 125. * pulse) as u8,
@@ -372,6 +373,40 @@ fn pause_is_visible_even_when_disconnected() {
     assert_ne!(paused.data, disconnected.data);
     state.link = Some(Default::default());
     assert_eq!(icon(&state, 0).data, paused.data);
+}
+
+#[test]
+fn paused_icon_stays_orange_while_listening_and_rippling() {
+    let mut state = State {
+        paused: true,
+        listening: true,
+        radio: Some("ready".into()),
+        ..Default::default()
+    };
+    let idle = icon(&state, 0);
+    assert_eq!(
+        idle.data,
+        icon(
+            &State {
+                paused: true,
+                ..Default::default()
+            },
+            0
+        )
+        .data
+    );
+    for direction in [Activity::Sent, Activity::Received] {
+        state.activity = Some((direction, std::time::Instant::now()));
+        let ripple = icon(&state, 200);
+        assert_ne!(ripple.data, idle.data);
+        for frame in [&idle, &ripple] {
+            for &[alpha, r, g, b] in frame.data.as_chunks::<4>().0 {
+                if alpha != 0 {
+                    assert_eq!([r, g, b], [255, 145, 32]);
+                }
+            }
+        }
+    }
 }
 
 #[test]
