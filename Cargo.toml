@@ -1,0 +1,28 @@
+[package]
+name = "continuity"
+version = "0.1.0"
+edition = "2024"
+description = "Universal Clipboard and proximity tools for Linux and iPhone"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "fs", "io-util", "signal"] }
+plist = "1.8"
+mdns-sd = "0.21"
+idevice = { git = "https://github.com/ksc98/idevice", rev = "31439cf74183ba5035d3e6fd4a897cf1b1cb3916", default-features = false, features = [
+    "ring","usbmuxd","core_device_proxy","notification_proxy", "tcp", "tunnel_tcp_stack", "rsd", "remote_pairing", "xpc", "core_device",
+    "mobile_image_mounter", "tss", "cryptexd",
+] }
+
+clap = { version="4", features=["derive"] }
+ksni = "0.3"
+image = {version="0.25", default-features=false, features=["jpeg","png","webp","gif","bmp","tiff","ico"]}
+zbus = "5"
+clipboard-rs = {version="0.3.6", default-features=false}
+infer = "0.22"
+scraper = {version="0.29",default-features=false}
+rclip-rtf = {version="0.1",features=["std","codepage"]}
+libheif-rs = {version="2",default-features=false,features=["v1_17"]}
+wl-clipboard-rs = "0.9.5"
+tokio-util = {version="0.7",features=["rt"]}
