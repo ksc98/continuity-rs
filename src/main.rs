@@ -6,6 +6,7 @@ mod history;
 mod phone;
 mod proximity;
 mod service;
+mod speed;
 mod transfer;
 mod tray;
 mod tunnel;
@@ -36,6 +37,14 @@ enum Action {
         command: transfer::Command,
     },
     Status,
+    /// Measure verified file throughput to the paired phone over LAN or USB.
+    SpeedTest {
+        #[arg(long)]
+        usb: bool,
+        /// Payload size in MiB.
+        #[arg(long,default_value_t=4,value_parser=clap::value_parser!(u32).range(1..=64))]
+        mib: u32,
+    },
     Pause,
     Resume,
     /// List or search the local, in-memory history.
@@ -105,6 +114,7 @@ async fn main() -> Result<()> {
         Enable => return enable(),
         Disable => return systemctl(&["disable", "--now", "continuity.service"]),
         Drop { command } => return transfer::run(command).await,
+        SpeedTest { usb, mib } => return speed::run(usb, mib).await,
         Status => "status".into(),
         Pause => "pause".into(),
         Resume => "resume".into(),

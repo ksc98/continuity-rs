@@ -16,6 +16,8 @@ On a compositor that starts outside systemd, import its display environment into
 
 ## Controls
 
+Run `continuity speed-test` to measure file transfers over the paired LAN tunnel, or add `--usb` for a cable. It uploads 4 MiB of random data, reads it back, verifies the bytes and removes the temporary file. Use `--mib 16` to change the size (1–64 MiB). This measures Apple File Conduit throughput, including protocol overhead. It leaves both clipboards alone. AirDrop uses a separate Wi-Fi link.
+
 The clipboard icon flashes blue up for a send and green down for a receive. Left-click the tray icon to pause or resume clipboard sync. Amber pause bars indicate paused sync. Right-click for history and AirDrop. CLI equivalents include `continuity pause`, `resume`, `history [query]`, `restore ID`, `pin ID` (toggle), `delete ID` and `clear`. History holds up to 50 copies and 64 MiB in memory, including pins. Clearing removes pins too. Restarting loses history and resets pause.
 
 The optional proximity lock uses BlueZ connection state on hci0. Use `bluetoothctl devices Paired` to find the connected phone and run `continuity proximity ADDRESS`. After seeing it connected, the service requests a session lock through loginctl after 30 seconds of confirmed disconnection. Use `continuity proximity off` to disable. Bluetooth can drop within range or remain connected at a distance. Keep the desktop's own idle lock enabled. No automatic unlock.

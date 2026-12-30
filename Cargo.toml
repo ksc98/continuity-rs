@@ -13,7 +13,7 @@ plist = "1.8"
 mdns-sd = "0.21"
 idevice = { git = "https://github.com/ksc98/idevice", rev = "31439cf74183ba5035d3e6fd4a897cf1b1cb3916", default-features = false, features = [
     "ring","usbmuxd","core_device_proxy","notification_proxy", "tcp", "tunnel_tcp_stack", "rsd", "remote_pairing", "xpc", "core_device",
-    "mobile_image_mounter", "tss", "cryptexd",
+    "afc", "mobile_image_mounter", "tss", "cryptexd",
 ] }
 
 clap = { version="4", features=["derive"] }
