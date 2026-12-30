@@ -7,7 +7,7 @@ use tokio::{
     sync::watch,
     time::{Duration, sleep},
 };
-struct Tray(State);
+struct Tray(State, i32);
 fn item(label: &str, cmd: String) -> MenuItem<Tray> {
     StandardItem {
         label: label.replace('_', "__"),
@@ -35,7 +35,7 @@ impl ksni::Tray for Tray {
         }
     }
     fn icon_pixmap(&self) -> Vec<Icon> {
-        vec![icon(&self.0)]
+        vec![icon(&self.0, self.1)]
     }
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let mut history = Vec::new();
@@ -97,7 +97,7 @@ impl ksni::Tray for Tray {
         menu
     }
 }
-fn icon(s: &State) -> Icon {
+fn icon(s: &State, frame: i32) -> Icon {
     let mut data = vec![0; 32 * 32 * 4];
     let color = match s.activity.map(|a| a.0) {
         Some(Activity::Transfer) => [255, 255, 170, 60],
@@ -114,6 +114,15 @@ fn icon(s: &State) -> Icon {
             } else {
                 y
             };
+            if matches!(s.activity, Some((Activity::Sent | Activity::Received, _))) {
+                let pos = row - 10 + frame;
+                let dx = (x - 16).abs();
+                if (0..20).contains(&pos) && (dx <= 2 || (pos - dx).abs() <= 2 && dx <= 10) {
+                    let i = (y * 32 + x) as usize * 4;
+                    data[i..i + 4].copy_from_slice(&color);
+                }
+                continue;
+            }
             let edge = (5..27).contains(&x)
                 && (5..30).contains(&y)
                 && (!(8..24).contains(&x) || !(8..27).contains(&y));
@@ -141,47 +150,72 @@ fn icon(s: &State) -> Icon {
 }
 pub async fn run(mut rx: watch::Receiver<State>) {
     let initial = rx.borrow().clone();
-    let Ok(handle) = Tray(initial).spawn().await else {
+    let Ok(handle) = Tray(initial, 0).spawn().await else {
         eprintln!("No tray host available");
         return;
     };
     loop {
         let mut snapshot = rx.borrow_and_update().clone();
-        let mut wait = Duration::from_secs(86400);
-        if let Some((_, when)) = snapshot.activity {
-            wait = Duration::from_millis(950).saturating_sub(when.elapsed());
-            if wait.is_zero() {
+        let mut frame = 0;
+        let mut wait = None;
+        if let Some((kind, when)) = snapshot.activity {
+            let elapsed = when.elapsed();
+            let next = match kind {
+                Activity::Transfer => Duration::from_millis(950),
+                _ => {
+                    let step = (elapsed.as_millis() / 80).min(18) as u64;
+                    frame = (step % 9) as i32;
+                    Duration::from_millis((step + 1).min(18) * 80)
+                }
+            };
+            if elapsed >= next {
                 snapshot.activity = None;
-                wait = Duration::from_secs(86400)
+            } else {
+                wait = Some(next - elapsed);
             }
         }
-        if handle.update(|t| t.0 = snapshot).await.is_none() {
+        if handle
+            .update(|t| *t = Tray(snapshot, frame))
+            .await
+            .is_none()
+        {
             return;
         }
         tokio::select! {
             res=rx.changed()=>if res.is_err(){return},
-            _=sleep(wait)=>{}
+            _=sleep(wait.unwrap_or_default()), if wait.is_some()=>{}
         }
     }
 }
 #[test]
 fn icons_distinguish_direction() {
     let mut state = State::default();
-    let idle = icon(&state);
+    let idle = icon(&state, 0);
     state.activity = Some((Activity::Sent, std::time::Instant::now()));
-    let sent = icon(&state);
+    let sent = icon(&state, 0);
     state.activity = Some((Activity::Received, std::time::Instant::now()));
-    assert_ne!(sent.data, icon(&state).data);
+    assert_ne!(sent.data, icon(&state, 0).data);
     assert_ne!(sent.data, idle.data);
+    let top = |i: Icon| {
+        i.data
+            .as_chunks::<128>()
+            .0
+            .iter()
+            .position(|row| row.iter().any(|b| *b != 0))
+            .unwrap()
+    };
+    assert_eq!(top(icon(&state, 8)), top(icon(&state, 0)) + 8);
+    state.activity = Some((Activity::Sent, std::time::Instant::now()));
+    assert_eq!(top(icon(&state, 8)) + 8, top(sent));
 }
 
 #[test]
 fn pause_is_visible_even_when_disconnected() {
     let mut state = State::default();
-    let disconnected = icon(&state);
+    let disconnected = icon(&state, 0);
     state.paused = true;
-    let paused = icon(&state);
+    let paused = icon(&state, 0);
     assert_ne!(paused.data, disconnected.data);
-    state.link = Some("Wi-Fi");
-    assert_eq!(icon(&state).data, paused.data);
+    state.link = Some(Default::default());
+    assert_eq!(icon(&state, 0).data, paused.data);
 }

@@ -10,15 +10,17 @@ Use a recent stable Rust toolchain, systemd, usbmuxd, libimobiledevice, pkg-conf
 2. Install from this checkout with `cargo install --locked --path .`.
 3. Run `continuity pair` with one phone attached. Confirm pairing on the phone.
 4. If the developer image is missing, provide your own Xcode iOS_DDI directory under `$XDG_DATA_HOME/continuity/ddi/iOS_DDI` (default `~/.local/share/continuity/ddi/iOS_DDI`). Include Restore and its BuildManifest. Installation can require Apple personalization and network access after a reboot.
-5. Run `continuity enable` and check `continuity status`. The service first tries the paired phone via local Wi-Fi discovery and falls back to USB. Use `continuity run --usb` in the foreground to force USB while the service is stopped.
+5. Run `continuity enable` and check `continuity status`. The service first tries the paired phone via LAN discovery (Ethernet or Wi-Fi) and falls back to USB. Use `continuity run --usb` in the foreground to force USB while the service is stopped.
 
 On a compositor that starts outside systemd, import its display environment into the user manager first. Use only one sync engine at a time. Restart the service after replacing the binary. Stop it with `continuity disable`.
 
 ## Controls
 
+`continuity status` shows the device, transport, last clipboard metadata request time and transfer counts. Milliseconds include phone processing time.
+
 Run `continuity speed-test` to measure file transfers over the paired LAN tunnel, or add `--usb` for a cable. It uploads 4 MiB of random data, reads it back, verifies the bytes and removes the temporary file. Use `--mib 16` to change the size (1–64 MiB). This measures Apple File Conduit throughput, including protocol overhead. It leaves both clipboards alone. AirDrop uses a separate Wi-Fi link.
 
-The clipboard icon flashes blue up for a send and green down for a receive. Left-click the tray icon to pause or resume clipboard sync. Amber pause bars indicate paused sync. Right-click for history and AirDrop. CLI equivalents include `continuity pause`, `resume`, `history [query]`, `restore ID`, `pin ID` (toggle), `delete ID` and `clear`. History holds up to 50 copies and 64 MiB in memory, including pins. Clearing removes pins too. Restarting loses history and resets pause.
+The clipboard icon animates a blue arrow up after the phone acknowledges a send and a green arrow down after Linux publishes a received copy. Left-click the tray icon to pause or resume clipboard sync. Amber pause bars indicate paused sync. Right-click for history and AirDrop. CLI equivalents include `continuity pause`, `resume`, `history [query]`, `restore ID`, `pin ID` (toggle), `delete ID` and `clear`. History holds up to 50 copies and 64 MiB in memory, including pins. Clearing removes pins too. Restarting loses history and resets pause.
 
 The optional proximity lock uses BlueZ connection state on hci0. Use `bluetoothctl devices Paired` to find the connected phone and run `continuity proximity ADDRESS`. After seeing it connected, the service requests a session lock through loginctl after 30 seconds of confirmed disconnection. Use `continuity proximity off` to disable. Bluetooth can drop within range or remain connected at a distance. Keep the desktop's own idle lock enabled. No automatic unlock.
 

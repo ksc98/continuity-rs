@@ -26,7 +26,7 @@ pub struct Phone {
     seen: Option<Value>,
     pub events: watch::Receiver<()>,
     _reader: AbortOnDropHandle<()>,
-    pub kind: &'static str,
+    pub connection: Connection,
 }
 fn stamp(board: &Value) -> Option<Value> {
     let meta = board.as_dictionary()?.get("metadata")?;
@@ -45,7 +45,7 @@ impl Phone {
                 .and_then(Result::ok)
         };
         let (mut t, kind) = match wifi {
-            Some(t) => (t, "Wi-Fi"),
+            Some(t) => (t, "LAN"),
             None => (
                 timeout(Duration::from_secs(10), Tunnel::usb(Some(&id))).await??,
                 "USB",
@@ -60,6 +60,7 @@ impl Phone {
                 Tunnel::wifi(&id).await?
             };
         }
+        let connection = describe(&mut t, kind).await;
         let mut proxy: Proxy = t.service().await?;
         proxy.observe_notification(CHANGED).await?;
         let (tx, events) = watch::channel(());
@@ -76,7 +77,7 @@ impl Phone {
             events,
             seen: None,
             _reader: reader,
-            kind,
+            connection,
         };
         phone.seen = phone.pull("allPromised").await?.as_ref().and_then(stamp);
         Ok(phone)
@@ -84,8 +85,12 @@ impl Phone {
     async fn pull(&mut self, policy: &str) -> Result<Option<Value>> {
         let mut data = Dictionary::new();
         data.insert(policy.into(), XPCObject::Dictionary(Dictionary::new()));
+        let started = std::time::Instant::now();
         self.client.send_object(xpc!({"command":"PULL","pasteboardName":"general","dataPolicy":XPCObject::Dictionary(data)}),true).await?;
         let reply = self.client.recv().await?;
+        if policy == "allPromised" {
+            self.connection.response = Some(started.elapsed());
+        }
         let mut dict = reply.into_dictionary().context("invalid PULL reply")?;
         // iOS can refuse a confidential, transient or already-synced copy.
         if dict.contains_key("error") {
@@ -158,4 +163,77 @@ impl Phone {
         ensure!(self.seen.is_some(), "phone rejected clipboard write");
         Ok(())
     }
+}
+
+/// Use the paired device's own labels. Missing metadata must not block sync.
+async fn describe(t: &mut Tunnel, transport: &'static str) -> Connection {
+    let mut name = None;
+    let mut model = None;
+    let _ = timeout(Duration::from_secs(2), async {
+        if let Ok(mut client) = t.service::<idevice::lockdown::LockdownClient>().await {
+            for (key, field) in [("MarketingName", &mut model), ("DeviceName", &mut name)] {
+                if let Ok(Value::String(value)) = client.get_value(Some(key), None).await {
+                    *field = Some(value);
+                }
+            }
+        }
+    })
+    .await;
+    let property = |key: &str| t.handshake.properties.get(key).and_then(Value::as_string);
+    connection_label(
+        name.as_deref().or(property("DeviceName")),
+        model.as_deref().or(property("ProductType")),
+        property("OSVersion"),
+        transport,
+    )
+}
+
+#[derive(Clone, Default)]
+pub struct Connection {
+    pub name: String,
+    pub detail: String,
+    pub transport: &'static str,
+    pub response: Option<Duration>,
+}
+
+fn connection_label(
+    name: Option<&str>,
+    model: Option<&str>,
+    version: Option<&str>,
+    transport: &'static str,
+) -> Connection {
+    fn clean(s: &str) -> Option<String> {
+        let s: String = s
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(80)
+            .collect();
+        (!s.is_empty()).then_some(s)
+    }
+    let model = model.and_then(clean);
+    let name = name
+        .and_then(clean)
+        .or_else(|| model.clone())
+        .unwrap_or_else(|| "iPhone".into());
+    let detail = model
+        .filter(|m| m != &name)
+        .into_iter()
+        .chain(version.and_then(clean).map(|v| format!("iOS {v}")))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    Connection {
+        name,
+        detail,
+        transport,
+        response: None,
+    }
+}
+
+#[test]
+fn phone_labels_are_optional_and_unique() {
+    assert_eq!(connection_label(None, None, None, "USB").name, "iPhone");
+    let c = connection_label(Some("Phone\n"), Some("Phone"), Some("18.1"), "LAN");
+    assert_eq!(c.name, "Phone");
+    assert_eq!(c.detail, "iOS 18.1");
 }

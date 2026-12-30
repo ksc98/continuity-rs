@@ -4,7 +4,7 @@ use crate::{
     clip::Clip,
     desktop::{Changes, Desktop},
     history::History,
-    phone::Phone,
+    phone::{Connection, Phone},
 };
 use anyhow::{Context, Result, bail};
 use std::{
@@ -25,7 +25,7 @@ pub enum Activity {
 }
 #[derive(Clone, Default)]
 pub struct State {
-    pub link: Option<&'static str>,
+    pub link: Option<Connection>,
     pub paused: bool,
     pub history: History,
     pub activity: Option<(Activity, Instant)>,
@@ -39,11 +39,49 @@ impl State {
     pub fn status(&self) -> String {
         format!(
             "{} · {} · {} sent · {} received",
-            self.link.unwrap_or("Disconnected"),
+            self.link.as_ref().map_or_else(
+                || "Disconnected".into(),
+                |c| format!("{} · {}", c.name, c.transport)
+            ),
             if self.paused { "paused" } else { "sync on" },
             self.sent,
             self.received
         )
+    }
+    fn report(&self, color: bool) -> String {
+        let (title, reset) = if color {
+            ("\x1b[1;36m", "\x1b[0m")
+        } else {
+            ("", "")
+        };
+        let mut out = if let Some(c) = &self.link {
+            let detail = if c.detail.is_empty() {
+                String::new()
+            } else {
+                format!("\n    {}", c.detail)
+            };
+            let latency = c.response.map_or_else(String::new, |r| {
+                format!(" · {:.1} ms", r.as_secs_f64() * 1000.)
+            });
+            format!(
+                "  {title}● {}{reset}{detail}\n\n    Connection   {}{latency}",
+                c.name, c.transport
+            )
+        } else {
+            format!("  {title}○ Disconnected{reset}\n")
+        };
+        let sync = if self.paused {
+            "Paused"
+        } else if self.link.is_some() {
+            "On"
+        } else {
+            "Waiting"
+        };
+        out.push_str(&format!(
+            "\n    Clipboard    {sync}\n    ↑ Sent       {}\n    ↓ Received   {}",
+            self.sent, self.received
+        ));
+        out
     }
     fn record(&mut self, direction: Activity, clip: Clip) {
         match direction {
@@ -97,7 +135,7 @@ fn action(
             })
         }
         "cancel" => state.send_modify(|s| s.cancel = s.transfer.take()),
-        "status" => return Ok(state.borrow().status()),
+        "status" => return Ok(state.borrow().report(arg == "color")),
         "history" => {
             return Ok(state
                 .borrow()
@@ -217,7 +255,7 @@ async fn synchronize(usb: bool, desktop: Desktop, state: Shared, mut events: Cha
     loop {
         if let Ok(Ok(mut p)) = timeout(Duration::from_secs(120), Phone::connect(usb)).await {
             events.mark_unchanged();
-            state.send_modify(|s| s.link = Some(p.kind));
+            state.send_modify(|s| s.link = Some(p.connection.clone()));
             if session(&mut p, &desktop, &state, &mut events)
                 .await
                 .is_err()
@@ -253,15 +291,39 @@ async fn session(
         }
         if state.borrow().paused {
             timeout(Duration::from_secs(10), p.baseline()).await??;
-            continue;
+        } else {
+            let clip = timeout(Duration::from_secs(90), p.read()).await??;
+            if let Some(clip) = clip
+                && !events.has_changed()?
+                && !state.borrow().paused
+            {
+                desktop.publish(&clip)?;
+                state.send_modify(|s| s.record(Activity::Received, clip));
+            }
         }
-        let Some(clip) = timeout(Duration::from_secs(90), p.read()).await?? else {
-            continue;
-        };
-        if events.has_changed()? || state.borrow().paused {
-            continue;
-        }
-        desktop.publish(&clip)?;
-        state.send_modify(|s| s.record(Activity::Received, clip));
+        // Latency only appears on demand. Avoid redrawing the tray on idle polls.
+        state.send_if_modified(|s| {
+            if let Some(link) = s.link.as_mut() {
+                link.response = p.connection.response;
+            }
+            false
+        });
     }
+}
+
+#[test]
+fn status_report() {
+    let mut s = State::default();
+    assert!(s.report(false).contains("Waiting"));
+    s.link = Some(Connection {
+        name: "Phone".into(),
+        transport: "LAN",
+        response: Some(Duration::from_millis(6)),
+        ..Default::default()
+    });
+    assert!(s.report(false).contains("LAN · 6.0 ms"));
+    assert!(!s.report(false).contains('\x1b'));
+    s.paused = true;
+    assert!(s.report(true).contains("Paused"));
+    assert!(s.report(true).contains('\x1b'));
 }

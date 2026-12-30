@@ -12,6 +12,7 @@ mod tray;
 mod tunnel;
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
+use std::io::IsTerminal;
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
@@ -115,6 +116,13 @@ async fn main() -> Result<()> {
         Disable => return systemctl(&["disable", "--now", "continuity.service"]),
         Drop { command } => return transfer::run(command).await,
         SpeedTest { usb, mib } => return speed::run(usb, mib).await,
+        Status
+            if std::io::stdout().is_terminal()
+                && std::env::var_os("NO_COLOR").is_none()
+                && std::env::var("TERM").is_ok_and(|v| v != "dumb") =>
+        {
+            "status color".into()
+        }
         Status => "status".into(),
         Pause => "pause".into(),
         Resume => "resume".into(),
