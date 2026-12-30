@@ -6,6 +6,7 @@ mod history;
 mod phone;
 mod proximity;
 mod service;
+mod transfer;
 mod tray;
 mod tunnel;
 use anyhow::{Result, ensure};
@@ -29,6 +30,11 @@ enum Action {
     Enable,
     /// Stop clipboard sync and disable its user service.
     Disable,
+    /// Send or receive files via an experimental AWDL session.
+    Drop {
+        #[command(subcommand)]
+        command: transfer::Command,
+    },
     Status,
     Pause,
     Resume,
@@ -98,6 +104,7 @@ async fn main() -> Result<()> {
         Run { usb } => return service::run(usb).await,
         Enable => return enable(),
         Disable => return systemctl(&["disable", "--now", "continuity.service"]),
+        Drop { command } => return transfer::run(command).await,
         Status => "status".into(),
         Pause => "pause".into(),
         Resume => "resume".into(),

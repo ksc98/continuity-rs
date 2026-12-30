@@ -53,7 +53,7 @@ impl ksni::Tray for Tray {
             history.push(entry.into());
         }
         history.push(item("Clear all", "clear".into()));
-        vec![
+        let mut menu = vec![
             StandardItem {
                 label: self.0.status(),
                 enabled: false,
@@ -71,12 +71,32 @@ impl ksni::Tray for Tray {
                 ..Default::default()
             }
             .into(),
-        ]
+        ];
+        if matches!(self.0.activity, Some((Activity::Transfer, _))) {
+            menu.push(item("Stop AirDrop", "cancel".into()));
+        } else {
+            menu.extend([
+                StandardItem {
+                    label: "Send with AirDrop…".into(),
+                    activate: Box::new(|_| crate::transfer::launch(true)),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
+                    label: "Receive with AirDrop…".into(),
+                    activate: Box::new(|_| crate::transfer::launch(false)),
+                    ..Default::default()
+                }
+                .into(),
+            ]);
+        }
+        menu
     }
 }
 fn icon(s: &State) -> Icon {
     let mut data = vec![0; 32 * 32 * 4];
     let color = match s.activity.map(|a| a.0) {
+        Some(Activity::Transfer) => [255, 255, 170, 60],
         Some(Activity::Sent) => [255, 100, 210, 255],
         Some(Activity::Received) => [255, 95, 230, 150],
         None if s.paused => [255, 255, 185, 60],
@@ -134,7 +154,10 @@ pub async fn run(mut rx: watch::Receiver<State>) {
         if handle.update(|t| t.0 = snapshot).await.is_none() {
             return;
         }
-        tokio::select! {res=rx.changed()=>if res.is_err(){return},_=sleep(wait)=>{}}
+        tokio::select! {
+            res=rx.changed()=>if res.is_err(){return},
+            _=sleep(wait)=>{}
+        }
     }
 }
 #[test]

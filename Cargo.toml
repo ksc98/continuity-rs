@@ -2,12 +2,13 @@
 name = "continuity"
 version = "0.1.0"
 edition = "2024"
-description = "Universal Clipboard and proximity tools for Linux and iPhone"
+default-run = "continuity"
+description = "Universal Clipboard, AirDrop and proximity tools for Linux and iPhone"
 license = "MIT"
 
 [dependencies]
 anyhow = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "fs", "io-util", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "fs", "io-util", "io-std", "signal","process"] }
 plist = "1.8"
 mdns-sd = "0.21"
 idevice = { git = "https://github.com/ksc98/idevice", rev = "31439cf74183ba5035d3e6fd4a897cf1b1cb3916", default-features = false, features = [
@@ -26,3 +27,11 @@ rclip-rtf = {version="0.1",features=["std","codepage"]}
 libheif-rs = {version="2",default-features=false,features=["v1_17"]}
 wl-clipboard-rs = "0.9.5"
 tokio-util = {version="0.7",features=["rt"]}
+bluer = {version="0.17.4",features=["bluetoothd"]}
+rustls = { version="0.23", default-features=false, features=["aws_lc_rs","std","tls12"] }
+owly-radio = "0.1.0"
+owly-airdrop = { version = "0.1.0", features = ["mdns"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"

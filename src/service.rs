@@ -21,6 +21,7 @@ use tokio::{
 pub enum Activity {
     Sent,
     Received,
+    Transfer,
 }
 #[derive(Clone, Default)]
 pub struct State {
@@ -28,6 +29,8 @@ pub struct State {
     pub paused: bool,
     pub history: History,
     pub activity: Option<(Activity, Instant)>,
+    pub cancel: Option<String>,
+    pub transfer: Option<String>,
     pub sent: usize,
     pub received: usize,
 }
@@ -46,6 +49,7 @@ impl State {
         match direction {
             Activity::Sent => self.sent += 1,
             Activity::Received => self.received += 1,
+            Activity::Transfer => {}
         }
         self.activity = Some((direction, Instant::now()));
         self.history.remember(clip)
@@ -83,6 +87,16 @@ fn action(
 ) -> Result<String> {
     let (verb, arg) = cmd.split_once(' ').unwrap_or((cmd, ""));
     match verb {
+        "transfer" => {
+            if state.borrow().cancel.as_deref() == Some(arg) {
+                return Ok("stop".into());
+            }
+            state.send_modify(|s| {
+                s.transfer = Some(arg.to_owned());
+                s.activity = Some((Activity::Transfer, Instant::now()));
+            })
+        }
+        "cancel" => state.send_modify(|s| s.cancel = s.transfer.take()),
         "status" => return Ok(state.borrow().status()),
         "history" => {
             return Ok(state

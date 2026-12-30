@@ -6,3 +6,7 @@ check:
 
 install:
     cargo install --locked --path . --root "$HOME/.local"
+
+install-radio:
+    cargo build --release --locked --bin continuity-radio
+    sudo install -Dm755 target/release/continuity-radio /usr/local/libexec/continuity-radio
